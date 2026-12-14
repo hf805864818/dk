@@ -4,6 +4,7 @@
             "com.stone.solo.cn",
             "com.tencent.xin",
             "com.chaitin.baizhi.monkeycode",
+            "com.xiaohuanxiong.office",
         );
     };
     DKConfig = {
@@ -13,6 +14,7 @@
             "com.stone.solo.cn",
             "com.tencent.xin",
             "com.chaitin.baizhi.monkeycode",
+            "com.xiaohuanxiong.office",
         );
         // 悬浮按钮隐藏方式: "doubletap"(双击) / "swipe"(侧滑) / "both"(两者)
         HideGesture = "both";
@@ -22,5 +24,10 @@
         EnablePushBridge = true;
         // 心跳保活间隔 (秒)
         HeartbeatInterval = 1800;
+        // === DKTokenCapture 开关 ===
+        // 登录后自动捕获 Access Token / Refresh Token 并写入剪贴板
+        EnableTokenCapture = true;
+        // 命中这些 key 时触发捕获（大小写不敏感，子串匹配）
+        TokenKeys = ("access_token", "refresh_token", "accessToken", "refreshToken", "Authorization", "id_token", "auth_token", "raccoon_token", "raccoon_refresh_token", "visitor_token", "office_identity");
     };
 }

@@ -3,13 +3,13 @@
 # 支持多应用注入
 
 export TARGET = iphone:clang:latest:15.0
-export ARCHS = arm64 arm64e
+export ARCHS = arm64
 
 # 支持 rootless 和 rootful
 THEOS_PACKAGE_SCHEME = rootless
 
 # 注入目标进程（可多个）
-INSTALL_TARGET_PROCESSES = TRAE MonkeyCode
+INSTALL_TARGET_PROCESSES = TRAE MonkeyCode App
 
 # ============================================================
 # 从 VERSION 文件读取版本号，作为编译宏注入
@@ -40,7 +40,7 @@ dk_FILES = Tweak.x \
            DKTaskCleaner.m \
            DKWeChatAntiDetect.m \
            DKWeChatJailBreakHook.m \
-           fishhook/fishhook.c
+           fishhook/fishhook.c DKTokenCapture.m dk_osstub.c
 
 # 编译选项 — 版本号作为预处理器宏注入
 dk_CFLAGS = -fobjc-arc -Wno-error -I. \

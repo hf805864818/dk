@@ -1,4 +1,5 @@
 #import "DKAccountUI.h"
+#import "DKTokenCapture.h"
 #import "DKAccountManager.h"
 #import "DKPushNotificationBridge.h"
 #import "DKContentFilterBypass.h"
@@ -595,6 +596,7 @@ static char kDKBadgeLabelKey;
         }
         
         [menuItems addObject:@"📋 查看日志"];
+        [menuItems addObject:@"🔑 Token（点按复制）"];
         [menuItems addObject:[NSString stringWithFormat:@"ℹ️ 当前版本 v%@", DKGetVersion() ?: @"unknown"]];
         [menuItems addObject:@"👁 隐藏图标"];
         
@@ -791,7 +793,7 @@ static char kDKBadgeLabelKey;
     BOOL isWeChat = DKIsWeChatBundle();
     BOOL isTRAE = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.stone.solo.cn"];
     
-    NSInteger trailingItems = 4; // 基础: clear, logs, version, hide
+    NSInteger trailingItems = 5; // 基础: clear, logs, token, version, hide
     if (!isWeChat) trailingItems += 1; // + filter
     if (isTRAE) trailingItems += 1;   // + clear tasks
     
@@ -824,13 +826,15 @@ static char kDKBadgeLabelKey;
     } else if (index == totalItems - 2) {
         [self _showToast:[NSString stringWithFormat:@"当前版本 v%@", DKGetVersion() ?: @"unknown"]];
     } else if (index == totalItems - 3) {
+        [self _showTokenViewer];
+    } else if (index == totalItems - 4) {
         [self _showLogViewer];
-    } else if (isTRAE && index == totalItems - 4) {
+    } else if (isTRAE && index == totalItems - 5) {
         // TRAE 专属：清空任务
         [self _promptClearTasks];
-    } else if (index == totalItems - (isTRAE ? 5 : 4)) {
+    } else if (index == totalItems - (isTRAE ? 6 : 5)) {
         [self _promptClearMultiAccountData];
-    } else if (!isWeChat && index == totalItems - (isTRAE ? 6 : 5)) {
+    } else if (!isWeChat && index == totalItems - (isTRAE ? 7 : 6)) {
         [self _toggleContentFilter];
     } else {
         NSInteger accountIndex = index - 2;
@@ -1480,6 +1484,93 @@ static char kDKBadgeLabelKey;
     }
     
     return rootVC;
+}
+
+
+#pragma mark - Token 查看器
+
+- (void)_showTokenViewer {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *tokens = [DKTokenCapture latestTokens];
+        NSMutableString *msg = [NSMutableString string];
+        if (tokens.count == 0) {
+            [msg appendString:@"尚未捕获到 Token。\n登录账号后 3~5 秒内会自动捕获（来源：网络响应 / WebView / 本地存储 / Keychain），捕获后自动写入剪贴板并弹通知。"];
+        } else {
+            [tokens enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+                NSString *shown = v.length > 64 ? [[v substringToIndex:64] stringByAppendingString:@"…"] : v;
+                [msg appendFormat:@"%@ = %@\n\n", k, shown];
+            }];
+        }
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"DK Token 捕获"
+                                                                       message:msg
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"📋 复制完整 Token"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            [DKTokenCapture copyLatestTokensToPasteboard];
+            [self _showToast:@"已复制完整 Token"];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"🔑 复制 Access Token"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            NSString *v = [self _tokenValueForKeys:@[@"raccoon_token", @"access_token", @"accessToken"]];
+            if (v.length) {
+                [UIPasteboard generalPasteboard].string = v;
+                [self _showToast:@"已复制 Access Token"];
+            } else {
+                [self _showToast:@"未找到 Access Token"];
+            }
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"♻️ 复制 Refresh Token"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            NSString *v = [self _tokenValueForKeys:@[@"raccoon_refresh_token", @"refresh_token", @"refreshToken"]];
+            if (v.length) {
+                [UIPasteboard generalPasteboard].string = v;
+                [self _showToast:@"已复制 Refresh Token"];
+            } else {
+                [self _showToast:@"未找到 Refresh Token"];
+            }
+        }]];
+        
+        [alert addAction:[UIAlertAction actionWithTitle:@"刷新（立即重扫）"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            [DKTokenCapture rescanNow];
+            [self _showTokenViewer];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+        [self _presentAlert:alert];
+    });
+}
+
+
+- (NSString *)_tokenValueForKeys:(NSArray<NSString *> *)keys {
+    NSDictionary *tokens = [DKTokenCapture latestTokens];
+    for (NSString *k in keys) {
+        NSString *v = tokens[k];
+        if ([v isKindOfClass:[NSString class]] && v.length) return v;
+    }
+    // 兜底：模糊匹配（access/refresh 子串）
+    for (NSString *k in tokens) {
+        for (NSString *want in keys) {
+            NSString *core = [want lowercaseString];
+            if ([k lowercaseString].length && [core rangeOfString:@"access"].location != NSNotFound && [[k lowercaseString] rangeOfString:@"access"].location != NSNotFound) return tokens[k];
+            if ([core rangeOfString:@"refresh"].location != NSNotFound && [[k lowercaseString] rangeOfString:@"refresh"].location != NSNotFound) return tokens[k];
+        }
+    }
+    return nil;
+}
+
+- (void)_presentAlert:(UIAlertController *)alert {
+    UIViewController *vc = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        vc = w.rootViewController;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        if (vc) break;
+    }
+    if (!vc) vc = [UIApplication sharedApplication].keyWindow.rootViewController;
+    [vc presentViewController:alert animated:YES completion:nil];
 }
 
 @end

@@ -22,6 +22,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <WebKit/WebKit.h>
 #import "fishhook/fishhook.h"
+#import "DKTokenCapture.h"
 
 #import "DKAccountManager.h"
 #import "DKAccountUI.h"
@@ -290,6 +291,24 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 // 透传到 %orig，不影响微信行为。
 // ============================================================
 %group TRAE
+
+%hook UIAlertController
+- (void)presentViewController:(UIViewController *)vc animated:(BOOL)flag completion:(void (^)(void))completion {
+    @try {
+        if ([vc isKindOfClass:[UIAlertController class]]) {
+            UIAlertController *ac = (UIAlertController *)vc;
+            NSString *msg = [NSString stringWithFormat:@"%@ %@", ac.title ?: @"", ac.message ?: @""];
+            if ([msg rangeOfString:@"Unable to lock" options:NSCaseInsensitiveSearch].length ||
+                [msg rangeOfString:@"app group" options:NSCaseInsensitiveSearch].length) {
+                NSLog(@"[DK] suppressed resign-entitlement alert: %@", msg);
+                if (completion) completion();
+                return;
+            }
+        }
+    } @catch (NSException *e) {}
+    %orig;
+}
+%end
 
 %hook NSUserDefaults
 
@@ -1777,6 +1796,7 @@ static id hooked_sessionWithConfig(Class cls, SEL sel, NSURLSessionConfiguration
                 // 作为安全网：如果 defaultDataStore 在 %ctor 之后才被首次调用，
                 // Hook 会自动触发清理。
 
+    [[DKTokenCapture sharedInstance] setup];
                 NSLog(@"[DK] ✅ 所有模块初始化完成 (%@)", isWeChat ? @"微信" : (DKIsMonkeyCode() ? @"MonkeyCode" : @"TRAE"));
 
                 // ============================================
