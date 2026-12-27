@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.122] - 2026-12-27
+
+- dada7ee ci: use Intel macOS runner to avoid arm64 queue
+- 1302027 fix(muse): isolate App Group/suite/keychain and preserve login state on account switch; fix weak osstub
+- d571ef0 v1.0.121: Token auto-capture (Cookie/localStorage/network/defaults) + dual copy buttons + com.xiaohuanxiong.office injection
+
+
 ## [1.0.116] - 2026-08-14
 
 - a631498 fix: 修复编译错误
