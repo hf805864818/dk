@@ -9,6 +9,11 @@
 
 + (instancetype)sharedInstance;
 
+/// 判断路径是否为 DK 子账号隔离 UserDefaults 的底层 plist
+/// 该文件必须始终通过原始沙盒路径访问，不能被文件 Hook 改写到账号目录，
+/// 否则“存在性检查”会看账号目录，而 NSDictionary 读写会看原始沙盒，导致默认值丢失。
+BOOL DKIsDKInternalDefaultsPath(NSString *path);
+
 /// 初始化数据隔离 Hook
 - (void)setup;
 

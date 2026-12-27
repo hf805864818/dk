@@ -170,27 +170,33 @@ static BOOL DKIsSessionRelatedDefaultsKey(NSString *key) {
     DKSessionRestoreInProgress = YES;
 
     @try {
+        DKAccountManager *manager = [DKAccountManager sharedManager];
+        BOOL isDefault = [accountName isEqualToString:[manager defaultAccountName]];
+        NSArray *cookiesData = sessionData[@"cookies"];
+        BOOL hasCookiesToRestore = [cookiesData isKindOfClass:[NSArray class]] && cookiesData.count > 0;
+
         // 恢复前先清理旧登录态，避免不同账号互相污染。
-        // 默认账号不清除原始 UserDefaults 认证键：
-        // 默认账号快照可能未捕获 TRAE 实际使用的认证键名，
-        // 预先清除会导致原始登录态被误删且无法恢复。
-        [self _clearCurrentSessionStateForAccount:accountName];
+        // 默认账号：只有在快照里确实有 Cookie 可恢复时才清 Cookie；
+        // 若没有 Cookie 快照，绝不能清掉 AppDataManager 刚从 .default_backup
+        // 恢复出来的 Library/Cookies（Hatch 的 NSHTTPCookieStorage 会因此全空）。
+        if (!isDefault || hasCookiesToRestore) {
+            [self _clearCurrentSessionStateForAccount:accountName];
+        }
 
         // 恢复 Cookie
-        NSArray *cookiesData = sessionData[@"cookies"];
-        if (cookiesData) {
+        if (hasCookiesToRestore) {
             [self _restoreCookiesFromData:cookiesData];
         }
 
         // 恢复 HTTP 头部 Token
         NSDictionary *headers = sessionData[@"authHeaders"];
         if (headers) {
-            DKAccountManager *manager = [DKAccountManager sharedManager];
-            BOOL isDefault = [accountName isEqualToString:[manager defaultAccountName]];
             // 默认账号：如果有完整域快照（__DK_FULL_DOMAIN__），则恢复。
             // 完整域快照是可靠的：它记录了切换前默认账号的完整 UserDefaults 状态。
             // 如果没有完整域快照，跳过恢复，避免旧白名单快照覆盖默认账号登录态。
-            if (!isDefault || headers[@"__DK_FULL_DOMAIN__"]) {
+            NSDictionary *fullDomain = headers[@"__DK_FULL_DOMAIN__"];
+            BOOL hasFullDomain = [fullDomain isKindOfClass:[NSDictionary class]] && fullDomain.count > 0;
+            if (!isDefault || hasFullDomain) {
                 [self _restoreAuthHeaders:headers];
             } else {
                 NSLog(@"[DK] 默认账号无完整域快照，跳过 authHeaders 恢复，仅恢复 Cookie");
@@ -399,7 +405,7 @@ static BOOL DKIsSessionRelatedDefaultsKey(NSString *key) {
         // 固定白名单无法覆盖，必须全量备份。
         NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
         NSDictionary *fullDomain = [defaults persistentDomainForName:bundleID];
-        if (fullDomain) {
+        if ([fullDomain isKindOfClass:[NSDictionary class]] && fullDomain.count > 0) {
             headers[@"__DK_FULL_DOMAIN__"] = fullDomain;
             NSLog(@"[DK] 默认账号完整 UserDefaults 域已捕获 %lu 键", (unsigned long)fullDomain.count);
         }
@@ -445,7 +451,7 @@ static BOOL DKIsSessionRelatedDefaultsKey(NSString *key) {
 
     // 检查是否有完整域快照（默认账号专用）
     NSDictionary *fullDomain = headers[@"__DK_FULL_DOMAIN__"];
-    if (fullDomain) {
+    if ([fullDomain isKindOfClass:[NSDictionary class]] && fullDomain.count > 0) {
         DKAccountManager *manager = [DKAccountManager sharedManager];
         NSString *currentAccount = [manager currentAccountName];
         if ([currentAccount isEqualToString:[manager defaultAccountName]]) {
@@ -556,53 +562,134 @@ static BOOL DKIsSessionRelatedDefaultsKey(NSString *key) {
 // 时误删或覆盖默认账号的 Keychain 数据。
 // ============================================================
 
-- (void)backupDefaultAccountKeychain {
-    NSLog(@"[DK] 备份默认账号 Keychain 数据...");
-
-    // 覆盖所有 Keychain 类，不只是 GenericPassword。
-    // TTAccountSDK 可能使用 InternetPassword 或 Key 类存储凭证。
-    NSArray *keychainClasses = @[
+// 只备份可导出、可完整重建的账号凭证类。
+// kSecClassKey 的私钥无法通过 kSecReturnData 导出；旧代码把 Key 类也清掉，
+// Hatch/Muse 的登录加密密钥、App Attest/设备密钥会被永久破坏，切回默认账号
+// 后表现为“会话失效、必须重新登录”。设备密钥本来就被 Keychain Hook 跳过，
+// 不应在切走时删除。
+static NSArray *DKDefaultAccountKeychainClasses(void) {
+    return @[
         (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecClassInternetPassword,
-        (__bridge id)kSecClassKey,
     ];
+}
 
+static BOOL DKKeychainValueHasDKPrefix(id value) {
+    if ([value isKindOfClass:[NSString class]]) {
+        return [(NSString *)value hasPrefix:@"DK_"];
+    }
+    if ([value isKindOfClass:[NSData class]]) {
+        NSString *str = [[NSString alloc] initWithData:(NSData *)value encoding:NSUTF8StringEncoding];
+        return [str hasPrefix:@"DK_"];
+    }
+    return NO;
+}
+
+static BOOL DKKeychainItemIsSubAccount(NSDictionary *item) {
+    if (![item isKindOfClass:[NSDictionary class]]) return NO;
+    NSArray *keys = @[
+        (__bridge id)kSecAttrService,
+        (__bridge id)kSecAttrAccount,
+        (__bridge id)kSecAttrLabel,
+        (__bridge id)kSecAttrGeneric,
+    ];
+    for (id key in keys) {
+        if (DKKeychainValueHasDKPrefix(item[key])) return YES;
+    }
+    return NO;
+}
+
+- (NSString *)_defaultKeychainPendingMarkerPath {
+    return [[[DKAccountManager sharedManager] accountsRootPath]
+            stringByAppendingPathComponent:@".dk_default_keychain_pending"];
+}
+
+- (NSArray *)_copyAllDefaultKeychainItemsForClass:(id)secClass status:(OSStatus *)outStatus {
+    NSMutableDictionary *query = [NSMutableDictionary dictionary];
+    query[(__bridge id)kSecClass] = secClass;
+    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitAll;
+    query[(__bridge id)kSecReturnAttributes] = @YES;
+    query[(__bridge id)kSecReturnData] = @YES;
+    // 同时覆盖 iCloud Keychain 同步项；部分系统版本不接受 Any，回退重试。
+    query[(__bridge id)kSecAttrSynchronizable] = (__bridge id)kSecAttrSynchronizableAny;
+
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status == errSecParam) {
+        if (result) { CFRelease(result); result = NULL; }
+        [query removeObjectForKey:(__bridge id)kSecAttrSynchronizable];
+        status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    }
+    if (outStatus) *outStatus = status;
+
+    if (status == errSecItemNotFound) {
+        if (result) CFRelease(result);
+        return @[];
+    }
+    if (status != errSecSuccess || !result) {
+        if (result) CFRelease(result);
+        return nil;
+    }
+
+    NSArray *items = nil;
+    if (CFGetTypeID(result) == CFArrayGetTypeID()) {
+        items = (__bridge_transfer NSArray *)result;
+    } else if (CFGetTypeID(result) == CFDictionaryGetTypeID()) {
+        items = @[(__bridge_transfer NSDictionary *)result];
+    } else {
+        CFRelease(result);
+        return nil;
+    }
+    NSMutableArray *dicts = [NSMutableArray arrayWithCapacity:items.count];
+    for (id item in items) {
+        if ([item isKindOfClass:[NSDictionary class]]) [dicts addObject:item];
+    }
+    return dicts;
+}
+
+- (NSData *)_defaultKeychainBackupDataIfValid {
+    NSString *snapshotPath = [self sessionPathForAccount:@"__default_keychain__"];
+    NSData *archivedData = [NSData dataWithContentsOfFile:snapshotPath];
+    if (!archivedData) return nil;
+    NSString *checksumPath = [snapshotPath stringByAppendingString:@".sha256"];
+    NSString *savedChecksum = [NSString stringWithContentsOfFile:checksumPath
+                                                        encoding:NSUTF8StringEncoding
+                                                           error:nil];
+    if (savedChecksum.length == 0) return nil;
+    NSString *actualChecksum = DKSHA256ForData(archivedData);
+    if (![savedChecksum isEqualToString:actualChecksum]) {
+        NSLog(@"[DK] ❌ 默认账号 Keychain 备份校验失败（expected=%@ actual=%@）",
+              savedChecksum, actualChecksum);
+        return nil;
+    }
+    return archivedData;
+}
+
+- (BOOL)_backupDefaultAccountKeychainNow {
+    NSLog(@"[DK] 备份默认账号 Keychain 数据...");
     NSMutableArray *allItems = [NSMutableArray array];
 
-    for (id secClass in keychainClasses) {
-        NSDictionary *query = @{
-            (__bridge id)kSecClass: secClass,
-            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
-            (__bridge id)kSecReturnAttributes: @YES,
-            (__bridge id)kSecReturnData: @YES,
-        };
-
-        CFTypeRef result = NULL;
-        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-
-        if (status == errSecSuccess && result) {
-            NSArray *items = (__bridge_transfer NSArray *)result;
-            for (NSDictionary *item in items) {
-                NSString *service = item[(__bridge id)kSecAttrService];
-                NSString *account = item[(__bridge id)kSecAttrAccount];
-                // 跳过已有 DK_ 前缀的子账号 Keychain 项
-                if ([service hasPrefix:@"DK_"] || [account hasPrefix:@"DK_"]) {
-                    continue;
-                }
-                // 标记 Keychain 类别，恢复时需要
-                NSMutableDictionary *taggedItem = [item mutableCopy];
-                taggedItem[@"__DK_KeychainClass__"] = secClass;
-                [allItems addObject:taggedItem];
+    for (id secClass in DKDefaultAccountKeychainClasses()) {
+        OSStatus status = errSecSuccess;
+        NSArray *items = [self _copyAllDefaultKeychainItemsForClass:secClass status:&status];
+        if (!items) {
+            NSLog(@"[DK] ❌ 读取默认账号 Keychain 失败 class=%@ status=%d，放弃备份",
+                  secClass, (int)status);
+            return NO;
+        }
+        for (NSDictionary *item in items) {
+            if (DKKeychainItemIsSubAccount(item)) continue;
+            NSData *valueData = item[(__bridge id)kSecValueData];
+            if (![valueData isKindOfClass:[NSData class]] || valueData.length == 0) {
+                // 无法导出 data 的项（例如受 ACL 保护）不备份也不删除。
+                continue;
             }
+            NSMutableDictionary *taggedItem = [item mutableCopy];
+            taggedItem[@"__DK_KeychainClass__"] = secClass;
+            [allItems addObject:taggedItem];
         }
     }
 
-    if (allItems.count == 0) {
-        NSLog(@"[DK] 默认账号无有效 Keychain 项");
-        return;
-    }
-
-    // 保存到默认账号快照目录
     NSString *snapshotPath = [self sessionPathForAccount:@"__default_keychain__"];
     NSString *dir = [snapshotPath stringByDeletingLastPathComponent];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
@@ -615,86 +702,73 @@ static BOOL DKIsSessionRelatedDefaultsKey(NSString *key) {
                                                                  error:nil];
     if (!archivedData) {
         NSLog(@"[DK] ❌ 默认账号 Keychain 归档失败，备份中止");
-        return;
+        return NO;
     }
 
-    // 计算校验和，写入相邻文件
-    NSString *checksum = DKSHA256ForData(archivedData);
+    // 先删旧校验和，再写新数据，最后写校验和；避免崩溃后出现“新数据 + 旧校验和”。
     NSString *checksumPath = [snapshotPath stringByAppendingString:@".sha256"];
+    [[NSFileManager defaultManager] removeItemAtPath:checksumPath error:nil];
+    if (![archivedData writeToFile:snapshotPath atomically:YES]) {
+        NSLog(@"[DK] ❌ 默认账号 Keychain 备份写入失败");
+        return NO;
+    }
+    NSString *checksum = DKSHA256ForData(archivedData);
     [checksum writeToFile:checksumPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-    [archivedData writeToFile:snapshotPath atomically:YES];
-
-    // 验证写入
     NSData *verifyData = [NSData dataWithContentsOfFile:snapshotPath];
     NSString *verifyChecksum = DKSHA256ForData(verifyData);
-    if ([verifyChecksum isEqualToString:checksum]) {
-        NSLog(@"[DK] ✅ 默认账号 Keychain 已备份 %lu 项（校验和: %@）", (unsigned long)allItems.count, checksum);
-    } else {
+    if (![verifyChecksum isEqualToString:checksum]) {
         NSLog(@"[DK] ❌ 默认账号 Keychain 备份校验失败！写入数据与预期不一致");
+        return NO;
     }
+    NSLog(@"[DK] ✅ 默认账号 Keychain 已备份 %lu 项（校验和: %@）",
+          (unsigned long)allItems.count, checksum);
+    return YES;
+}
+
+- (void)backupDefaultAccountKeychain {
+    [self _backupDefaultAccountKeychainNow];
 }
 
 - (void)clearDefaultAccountKeychainForSubAccountStartup {
     NSLog(@"[DK] 清空默认账号 Keychain，避免子账号启动时读取默认登录态...");
 
-    NSArray *keychainClasses = @[
-        (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecClassInternetPassword,
-        (__bridge id)kSecClassKey,
-    ];
+    // 清空前必须有有效、可校验的备份，否则宁可让子账号读到旧数据也不能
+    // 把默认账号凭证永久删掉（这正是切回默认账号后要求重新登录的常见原因）。
+    if (![self _defaultKeychainBackupDataIfValid]) {
+        if (![self _backupDefaultAccountKeychainNow] || ![self _defaultKeychainBackupDataIfValid]) {
+            NSLog(@"[DK] ❌ 默认账号 Keychain 备份无效，放弃清空（避免默认账号永久掉登录）");
+            return;
+        }
+    }
+
+    // 先写“待恢复”标记：即使清空过程中进程被杀，下次默认账号启动仍会恢复。
+    NSString *marker = [self _defaultKeychainPendingMarkerPath];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[marker stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    [@"1" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     NSInteger deleted = 0;
-
-    for (id secClass in keychainClasses) {
-        NSDictionary *query = @{
-            (__bridge id)kSecClass: secClass,
-            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
-            (__bridge id)kSecReturnAttributes: @YES,
-        };
-
-        CFTypeRef result = NULL;
-        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-        if (status != errSecSuccess || !result) {
-            if (result) CFRelease(result);
+    for (id secClass in DKDefaultAccountKeychainClasses()) {
+        OSStatus status = errSecSuccess;
+        NSArray *items = [self _copyAllDefaultKeychainItemsForClass:secClass status:&status];
+        if (!items) {
+            NSLog(@"[DK] 读取待清理 Keychain 项失败 class=%@ status=%d", secClass, (int)status);
             continue;
         }
-
-        NSArray *items = nil;
-        if (CFGetTypeID(result) == CFArrayGetTypeID()) {
-            items = (__bridge NSArray *)result;
-        } else if (CFGetTypeID(result) == CFDictionaryGetTypeID()) {
-            items = @[(__bridge NSDictionary *)result];
-        }
-
         for (NSDictionary *item in items) {
-            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            if (DKKeychainItemIsSubAccount(item)) continue;
+            NSData *valueData = item[(__bridge id)kSecValueData];
+            if (![valueData isKindOfClass:[NSData class]] || valueData.length == 0) continue;
 
-            NSString *service = item[(__bridge id)kSecAttrService];
-            NSString *account = item[(__bridge id)kSecAttrAccount];
-            NSString *label = item[(__bridge id)kSecAttrLabel];
+            id service = item[(__bridge id)kSecAttrService];
+            id account = item[(__bridge id)kSecAttrAccount];
+            id label = item[(__bridge id)kSecAttrLabel];
             id generic = item[(__bridge id)kSecAttrGeneric];
-
-            // 只清理原始默认账号项，保留所有 DK_ 子账号项。
-            BOOL isSubAccountItem = NO;
-            NSArray *stringFields = @[service ?: @"", account ?: @"", label ?: @""];
-            for (NSString *field in stringFields) {
-                if ([field isKindOfClass:[NSString class]] && [field hasPrefix:@"DK_"]) {
-                    isSubAccountItem = YES;
-                    break;
-                }
-            }
-            if (!isSubAccountItem && [generic isKindOfClass:[NSData class]]) {
-                NSString *genericString = [[NSString alloc] initWithData:generic encoding:NSUTF8StringEncoding];
-                if ([genericString hasPrefix:@"DK_"]) {
-                    isSubAccountItem = YES;
-                }
-            } else if (!isSubAccountItem && [generic isKindOfClass:[NSString class]]) {
-                if ([(NSString *)generic hasPrefix:@"DK_"]) {
-                    isSubAccountItem = YES;
-                }
-            }
-            if (isSubAccountItem) continue;
+            id accessGroup = item[(__bridge id)kSecAttrAccessGroup];
+            id synchronizable = item[(__bridge id)kSecAttrSynchronizable];
 
             NSMutableDictionary *deleteQuery = [NSMutableDictionary dictionary];
             deleteQuery[(__bridge id)kSecClass] = secClass;
@@ -702,128 +776,140 @@ static BOOL DKIsSessionRelatedDefaultsKey(NSString *key) {
             if (account) deleteQuery[(__bridge id)kSecAttrAccount] = account;
             if (label) deleteQuery[(__bridge id)kSecAttrLabel] = label;
             if (generic) deleteQuery[(__bridge id)kSecAttrGeneric] = generic;
-            if (item[(__bridge id)kSecAttrAccessGroup]) {
-                deleteQuery[(__bridge id)kSecAttrAccessGroup] = item[(__bridge id)kSecAttrAccessGroup];
-            }
+            if (accessGroup) deleteQuery[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+            if (synchronizable) deleteQuery[(__bridge id)kSecAttrSynchronizable] = synchronizable;
 
             if (deleteQuery.count > 1) {
-                OSStatus deleteStatus = SecItemDelete((__bridge CFDictionaryRef)deleteQuery);
-                if (deleteStatus == errSecSuccess) {
-                    deleted++;
-                }
+                OSStatus ds = SecItemDelete((__bridge CFDictionaryRef)deleteQuery);
+                if (ds == errSecSuccess) deleted++;
             }
         }
-
-        CFRelease(result);
     }
-
-    NSLog(@"[DK] 默认账号 Keychain 已临时清理 %ld 项", (long)deleted);
+    NSLog(@"[DK] 默认账号 Keychain 已临时清理 %ld 项（Key 类保留）", (long)deleted);
 }
 
-- (void)restoreDefaultAccountKeychain {
+- (BOOL)_restoreDefaultAccountKeychainNow {
     NSLog(@"[DK] 恢复默认账号 Keychain 数据...");
-
-    NSString *snapshotPath = [self sessionPathForAccount:@"__default_keychain__"];
-    NSData *archivedData = [NSData dataWithContentsOfFile:snapshotPath];
-
+    NSData *archivedData = [self _defaultKeychainBackupDataIfValid];
     if (!archivedData) {
-        NSLog(@"[DK] ⚠️ 默认账号 Keychain 备份不存在，跳过恢复");
-        return;
-    }
-
-    // 校验备份文件完整性
-    NSString *checksumPath = [snapshotPath stringByAppendingString:@".sha256"];
-    NSString *savedChecksum = [NSString stringWithContentsOfFile:checksumPath
-                                                        encoding:NSUTF8StringEncoding
-                                                           error:nil];
-    NSString *actualChecksum = DKSHA256ForData(archivedData);
-
-    if (savedChecksum && ![savedChecksum isEqualToString:actualChecksum]) {
-        NSLog(@"[DK] ❌ 默认账号 Keychain 备份校验失败！备份文件可能已损坏");
-        NSLog(@"[DK] 预期校验和: %@", savedChecksum);
-        NSLog(@"[DK] 实际校验和: %@", actualChecksum);
-        NSLog(@"[DK] 跳过恢复，保护默认账号原始 Keychain 数据");
-        return;
-    }
-
-    if (savedChecksum) {
-        NSLog(@"[DK] ✅ 备份文件校验通过（%lu 字节）", (unsigned long)archivedData.length);
-    } else {
-        NSLog(@"[DK] ⚠️ 未找到校验和文件，跳过完整性验证（旧版本备份）");
+        NSLog(@"[DK] ⚠️ 默认账号 Keychain 备份不存在或校验失败，跳过恢复");
+        return NO;
     }
 
     NSError *error = nil;
     NSSet *allowedClasses = [NSSet setWithObjects:
                              [NSArray class],
+                             [NSMutableArray class],
                              [NSDictionary class],
                              [NSMutableDictionary class],
                              [NSString class],
                              [NSData class],
                              [NSNumber class],
+                             [NSDate class],
                              nil];
     NSArray *items = [NSKeyedUnarchiver unarchivedObjectOfClasses:allowedClasses
                                                          fromData:archivedData
                                                             error:&error];
-    if (!items || error) {
+    if (!items || error || ![items isKindOfClass:[NSArray class]]) {
         NSLog(@"[DK] 默认账号 Keychain 备份解档失败: %@", error);
-        return;
+        return NO;
     }
 
+    NSArray *preservedKeys = @[
+        (__bridge id)kSecAttrAccessGroup,
+        (__bridge id)kSecAttrAccessible,
+        (__bridge id)kSecAttrSynchronizable,
+        (__bridge id)kSecAttrLabel,
+        (__bridge id)kSecAttrGeneric,
+        (__bridge id)kSecAttrDescription,
+        (__bridge id)kSecAttrComment,
+        (__bridge id)kSecAttrCreator,
+        (__bridge id)kSecAttrType,
+        (__bridge id)kSecAttrSubject,
+        (__bridge id)kSecAttrIssuer,
+        (__bridge id)kSecAttrSerialNumber,
+        (__bridge id)kSecAttrPath,
+        (__bridge id)kSecAttrSecurityDomain,
+        (__bridge id)kSecAttrProtocol,
+        (__bridge id)kSecAttrAuthenticationType,
+        (__bridge id)kSecAttrServer,
+        (__bridge id)kSecAttrPort,
+    ];
+
     NSInteger restored = 0;
+    NSInteger failed = 0;
     for (NSDictionary *item in items) {
-        NSString *service = item[(__bridge id)kSecAttrService];
-        NSString *account = item[(__bridge id)kSecAttrAccount];
-        NSData *data = item[(__bridge id)kSecValueData];
-        // 使用备份时标记的 Keychain 类别
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
         id secClass = item[@"__DK_KeychainClass__"];
-        if (!secClass) {
-            secClass = (__bridge id)kSecClassGenericPassword;
+        if (![secClass isKindOfClass:[NSString class]]) continue;
+        if (![secClass isEqual:(__bridge id)kSecClassGenericPassword] &&
+            ![secClass isEqual:(__bridge id)kSecClassInternetPassword]) {
+            continue;
         }
+        NSData *data = item[(__bridge id)kSecValueData];
+        if (![data isKindOfClass:[NSData class]] || data.length == 0) { failed++; continue; }
 
-        if (!service && !account) continue;
+        id service = item[(__bridge id)kSecAttrService];
+        id account = item[(__bridge id)kSecAttrAccount];
+        id accessGroup = item[(__bridge id)kSecAttrAccessGroup];
 
-        // 先删除旧项
         NSMutableDictionary *delQuery = [NSMutableDictionary dictionary];
         delQuery[(__bridge id)kSecClass] = secClass;
         if (service) delQuery[(__bridge id)kSecAttrService] = service;
         if (account) delQuery[(__bridge id)kSecAttrAccount] = account;
+        if (accessGroup) delQuery[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+        if (item[(__bridge id)kSecAttrSynchronizable]) {
+            delQuery[(__bridge id)kSecAttrSynchronizable] = item[(__bridge id)kSecAttrSynchronizable];
+        }
         SecItemDelete((__bridge CFDictionaryRef)delQuery);
 
-        // 写入新项
         NSMutableDictionary *addQuery = [NSMutableDictionary dictionary];
         addQuery[(__bridge id)kSecClass] = secClass;
         if (service) addQuery[(__bridge id)kSecAttrService] = service;
         if (account) addQuery[(__bridge id)kSecAttrAccount] = account;
-        if (data) {
-            addQuery[(__bridge id)kSecValueData] = data;
-        }
-        if (item[(__bridge id)kSecAttrLabel]) {
-            addQuery[(__bridge id)kSecAttrLabel] = item[(__bridge id)kSecAttrLabel];
-        }
-        if (item[(__bridge id)kSecAttrGeneric]) {
-            addQuery[(__bridge id)kSecAttrGeneric] = item[(__bridge id)kSecAttrGeneric];
-        }
-        if (item[(__bridge id)kSecAttrServer]) {
-            addQuery[(__bridge id)kSecAttrServer] = item[(__bridge id)kSecAttrServer];
-        }
-        if (item[(__bridge id)kSecAttrProtocol]) {
-            addQuery[(__bridge id)kSecAttrProtocol] = item[(__bridge id)kSecAttrProtocol];
-        }
-        if (item[(__bridge id)kSecAttrAccessGroup]) {
-            addQuery[(__bridge id)kSecAttrAccessGroup] = item[(__bridge id)kSecAttrAccessGroup];
-        }
-        if (item[(__bridge id)kSecAttrAccessible]) {
-            addQuery[(__bridge id)kSecAttrAccessible] = item[(__bridge id)kSecAttrAccessible];
+        addQuery[(__bridge id)kSecValueData] = data;
+        for (id key in preservedKeys) {
+            id value = item[key];
+            if (value && ![value isKindOfClass:[NSNull class]]) addQuery[key] = value;
         }
 
         OSStatus addStatus = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+        if (addStatus == errSecDuplicateItem) {
+            SecItemDelete((__bridge CFDictionaryRef)delQuery);
+            addStatus = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+        }
         if (addStatus == errSecSuccess) {
             restored++;
         } else {
-            NSLog(@"[DK] Keychain 恢复失败 service=%@ class=%@ status=%d", service, secClass, (int)addStatus);
+            failed++;
+            NSLog(@"[DK] Keychain 恢复失败 service=%@ account=%@ class=%@ status=%d",
+                  service, account, secClass, (int)addStatus);
         }
     }
-    NSLog(@"[DK] 默认账号 Keychain 已恢复 %ld 项", (long)restored);
+    NSLog(@"[DK] 默认账号 Keychain 恢复完成：成功 %ld 项，失败 %ld 项", (long)restored, (long)failed);
+    if (failed == 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:[self _defaultKeychainPendingMarkerPath] error:nil];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)restoreDefaultAccountKeychain {
+    [self _restoreDefaultAccountKeychainNow];
+}
+
+- (void)restoreDefaultAccountKeychainAtStartupIfNeeded {
+    DKAccountManager *manager = [DKAccountManager sharedManager];
+    NSString *current = [manager currentAccountName];
+    NSString *designated = [manager designatedDefaultAccountName];
+    if (![current isEqualToString:[manager defaultAccountName]] &&
+        !(designated && [current isEqualToString:designated])) {
+        return;
+    }
+    NSString *marker = [self _defaultKeychainPendingMarkerPath];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:marker]) return;
+    NSLog(@"[DK] 检测到默认账号 Keychain 待恢复标记，启动早期恢复...");
+    [self _restoreDefaultAccountKeychainNow];
 }
 
 @end

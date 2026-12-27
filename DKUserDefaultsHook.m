@@ -167,25 +167,9 @@ NSDictionary* DKReadAccountUserDefaultsDictionary(void) {
 
 // 同步账号的 UserDefaults 到文件
 void DKSyncAccountUserDefaults(void) {
-    DKAccountManager *manager = [DKAccountManager sharedManager];
-    NSString *currentAccount = [manager currentAccountName];
-    
-    if ([currentAccount isEqualToString:[manager defaultAccountName]]) return;
-    
-    // 注意：不要调用 [[NSUserDefaults standardUserDefaults] synchronize]，
-    // 这会触发 %hook 的 synchronize 方法，导致无限递归
-    
-    // 将缓存中的 NSUserDefaults 数据写入 plist 文件
-    for (NSString *cacheKey in _accountDefaultsCache) {
-        NSUserDefaults *defaults = _accountDefaultsCache[cacheKey];
-        NSDictionary *dict = [defaults dictionaryRepresentation];
-        
-        NSString *plistPath = [[DKDataIsolation sharedInstance] userDefaultsFileForSuiteName:
-                                [cacheKey containsString:@"_"] ? [[cacheKey componentsSeparatedByString:@"_"] lastObject] : nil];
-        if (plistPath) {
-            [dict writeToFile:plistPath atomically:YES];
-        }
-    }
+    // 所有写操作在 DKWriteAccountUserDefault / DKWriteAccountUserDefaultsDictionary
+    // 中已经 atomic 落盘到 dk_<bundleID>.plist，这里不再遍历 _accountDefaultsCache。
+    // 旧实现会把 suite 名按 "_" 拆分再写到其它 plist，导致同步出错误文件/覆盖。
 }
 
 // 清空当前账号的 UserDefaults 独立 plist

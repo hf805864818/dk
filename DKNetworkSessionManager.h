@@ -49,6 +49,9 @@
 /// 恢复默认账号 Keychain 数据（切回默认账号时）
 - (void)restoreDefaultAccountKeychain;
 
+/// 默认账号启动时（%ctor、App 初始化前）按待恢复标记恢复 Keychain
+- (void)restoreDefaultAccountKeychainAtStartupIfNeeded;
+
 /// 临时清空默认账号 Keychain 数据（切到子账号并重启前调用）
 - (void)clearDefaultAccountKeychainForSubAccountStartup;
 

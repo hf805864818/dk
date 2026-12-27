@@ -6,6 +6,9 @@
 #import <Security/Security.h>
 #import <unistd.h>
 
+// 定义在 Tweak.x：把子账号重定向 suite 的 cfprefsd 缓存强制刷盘
+extern void DKFlushIsolatedSuiteDefaults(void);
+
 // ============================================================
 // 账号元数据存储键
 // ============================================================
@@ -551,13 +554,6 @@ static NSString *_accountsRootPath = nil;
     // 如果当前是 B 账号，会错误读取/写入默认账号的登录态。
     [[DKNetworkSessionManager sharedManager] saveCurrentSession];
 
-    if (switchingFromDefaultToSubAccount) {
-        // 延迟安装 Hook 后，App 重启最早期会直接读取原始 Keychain。
-        // 如果不在退出前清空默认账号 Keychain，子账号启动仍会读到默认账号登录态。
-        // 默认账号 Keychain 已在上面备份，切回默认账号时会恢复。
-        [[DKNetworkSessionManager sharedManager] clearDefaultAccountKeychainForSubAccountStartup];
-    }
-
     // 保存旧账号状态后，暂停自动备份一段时间。
     // 如果用户不点"确定"而是切到后台，此时内存中的 _currentAccountName
     // 仍然是旧账号，Cookie/生命周期回调会正确保存到旧账号快照。
@@ -617,24 +613,23 @@ static NSString *_accountsRootPath = nil;
                 // 保存当前活跃账号标记到磁盘（在旧账号上下文中执行快照）
                 [self saveCurrentState];
 
+                if (switchingFromDefaultToSubAccount) {
+                    // 延迟到用户确认后、退出前才清空默认账号 Keychain：
+                    // 1) 用户取消切换时不会删掉默认账号 Keychain；
+                    // 2) 备份已在上面完成，clear 内部还会校验备份并写待恢复标记。
+                    [[DKNetworkSessionManager sharedManager] clearDefaultAccountKeychainForSubAccountStartup];
+                }
+
                 // 切换 _currentAccountName 并写入新账号到文件
                 _currentAccountName = name;
                 [self _saveCurrentAccountToFile:name];
 
-                // 恢复目标账号的 Keychain（仅默认账号需要）
-                // 注意：不在此处调用 restoreSessionForAccount。
-                //
-                // restoreSessionForAccount 会写入 UserDefaults / 隔离 plist，
-                // 但此时沙盒中仍是旧账号的数据（目录搬移在下次启动 %ctor 中完成）。
-                // 如果在此处写入目标账号的 UserDefaults，会污染旧账号的沙盒，
-                // 导致下次启动时 ensureDataOwnershipForAccount 把混合数据
-                // 保存到旧账号的隔离 plist，造成旧账号登录态丢失。
-                //
-                // 会话恢复统一在下次启动的 ensureDataOwnershipForAccount 中完成，
-                // 此时目录搬移已完成，沙盒中是目标账号的干净数据。
-                if ([name isEqualToString:kDKDefaultAccountName]) {
-                    [[DKNetworkSessionManager sharedManager] restoreDefaultAccountKeychain];
-                }
+                // 默认账号 Keychain 的恢复不在这里执行：
+                // 此时仍在子账号进程里，Hatch 的登录/退出清理逻辑和 Keychain 通知
+                // 还可能把刚恢复的默认账号凭证再次删除或覆盖。
+                // 切换前已在切换流程中备份默认账号 Keychain 并写入
+                // .dk_default_keychain_pending，下次默认账号启动的 %ctor 会
+                // 在 App 初始化前恢复（见 DKNetworkSessionManager）。
 
                 // 通知数据隔离层刷新
                 [[DKDataIsolation sharedInstance] setup];
@@ -649,9 +644,13 @@ static NSString *_accountsRootPath = nil;
 
                 // 退出前同步 NSUserDefaults
                 [[NSUserDefaults standardUserDefaults] synchronize];
+                // 子账号 suite 名被重定向为 __DK_ACCOUNT__<account>__<suite>，
+                // 由 cfprefsd 异步落盘；退出前强制 flush，保证下次启动能搬移。
+                DKFlushIsolatedSuiteDefaults();
 
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
+                    DKFlushIsolatedSuiteDefaults();
                     sync();
                     exit(0);
                 });

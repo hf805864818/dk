@@ -5,6 +5,7 @@
             "com.tencent.xin",
             "com.chaitin.baizhi.monkeycode",
             "com.xiaohuanxiong.office",
+            "com.facebook.hatch",
         );
     };
     DKConfig = {
@@ -15,6 +16,7 @@
             "com.tencent.xin",
             "com.chaitin.baizhi.monkeycode",
             "com.xiaohuanxiong.office",
+            "com.facebook.hatch",
         );
         // 悬浮按钮隐藏方式: "doubletap"(双击) / "swipe"(侧滑) / "both"(两者)
         HideGesture = "both";

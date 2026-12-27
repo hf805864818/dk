@@ -336,24 +336,50 @@ static NSString *const kDKLibraryOwnerFile = @".dk_library_owner";
     DKAccountManager *manager = [DKAccountManager sharedManager];
     if ([accountName isEqualToString:[manager defaultAccountName]]) return;
 
-    NSString *plistPath = [self _isolationPlistPath];
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:plistPath]) {
-        NSLog(@"[DK] 隔离 plist 不存在，跳过保存");
-        return;
-    }
-
     NSString *accountDir = [manager dataPathForAccount:accountName];
-    NSString *dstPath = [accountDir stringByAppendingPathComponent:@"Library/Preferences/dk_isolation.plist"];
-    [fm createDirectoryAtPath:[dstPath stringByDeletingLastPathComponent]
+    NSString *accountPrefsDir = [accountDir stringByAppendingPathComponent:@"Library/Preferences"];
+    [fm createDirectoryAtPath:accountPrefsDir
   withIntermediateDirectories:YES
                    attributes:@{NSFileProtectionKey: NSFileProtectionNone}
                         error:nil];
-    [fm removeItemAtPath:dstPath error:nil];
-    if ([fm copyItemAtPath:plistPath toPath:dstPath error:nil]) {
-        NSLog(@"[DK] 隔离 plist 已保存到账号「%@」的隔离目录", accountName);
+
+    // 1) 标准 NSUserDefaults 隔离 plist（保持旧文件名 dk_isolation.plist 兼容）
+    NSString *plistPath = [self _isolationPlistPath];
+    NSString *dstPath = [accountPrefsDir stringByAppendingPathComponent:@"dk_isolation.plist"];
+    if ([fm fileExistsAtPath:plistPath]) {
+        [fm removeItemAtPath:dstPath error:nil];
+        if ([fm copyItemAtPath:plistPath toPath:dstPath error:nil]) {
+            NSLog(@"[DK] 隔离 plist 已保存到账号「%@」的隔离目录", accountName);
+        } else {
+            NSLog(@"[DK] ⚠️ 隔离 plist 保存失败");
+        }
     } else {
-        NSLog(@"[DK] ⚠️ 隔离 plist 保存失败");
+        NSLog(@"[DK] 隔离 plist 不存在，跳过保存");
+    }
+
+    // 2) 子账号 suite 重定向文件：
+    //    __DK_ACCOUNT__<account>__<originalSuite>.plist
+    //    这些是 cfprefsd 真实写入的文件，切走前必须一并保存，否则切回该账号
+    //    后 suite 名下的 token / login UUID / remembered accounts 会全空。
+    NSString *prefsDir = [[self appHomePath] stringByAppendingPathComponent:@"Library/Preferences"];
+    NSString *suitePrefix = [NSString stringWithFormat:@"__DK_ACCOUNT__%@__", accountName];
+    NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:prefsDir error:nil] ?: @[];
+    NSUInteger savedSuites = 0;
+    for (NSString *item in files) {
+        if (![item hasPrefix:suitePrefix]) continue;
+        NSString *src = [prefsDir stringByAppendingPathComponent:item];
+        NSString *dst = [accountPrefsDir stringByAppendingPathComponent:item];
+        [fm removeItemAtPath:dst error:nil];
+        if ([fm copyItemAtPath:src toPath:dst error:nil]) {
+            savedSuites++;
+        } else {
+            NSLog(@"[DK] ⚠️ suite 隔离文件保存失败: %@", item);
+        }
+    }
+    if (savedSuites > 0) {
+        NSLog(@"[DK] 已保存 %lu 个子账号 suite 隔离 plist（账号「%@」）",
+              (unsigned long)savedSuites, accountName);
     }
 }
 
@@ -364,7 +390,8 @@ static NSString *const kDKLibraryOwnerFile = @".dk_library_owner";
 
     NSString *plistPath = [self _isolationPlistPath];
     NSString *accountDir = [manager dataPathForAccount:accountName];
-    NSString *srcPath = [accountDir stringByAppendingPathComponent:@"Library/Preferences/dk_isolation.plist"];
+    NSString *accountPrefsDir = [accountDir stringByAppendingPathComponent:@"Library/Preferences"];
+    NSString *srcPath = [accountPrefsDir stringByAppendingPathComponent:@"dk_isolation.plist"];
 
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:[plistPath stringByDeletingLastPathComponent]
@@ -384,6 +411,27 @@ static NSString *const kDKLibraryOwnerFile = @".dk_library_owner";
         // 无保存的隔离 plist（新账号），创建空文件
         [@{} writeToFile:plistPath atomically:YES];
         NSLog(@"[DK] 账号「%@」无隔离 plist 备份，创建空文件", accountName);
+    }
+
+    // 恢复该账号的 suite 重定向 plist（__DK_ACCOUNT__<account>__*.plist）。
+    NSString *suitePrefix = [NSString stringWithFormat:@"__DK_ACCOUNT__%@__", accountName];
+    NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:accountPrefsDir error:nil] ?: @[];
+    NSString *sandboxPrefsDir = [[self appHomePath] stringByAppendingPathComponent:@"Library/Preferences"];
+    NSUInteger restoredSuites = 0;
+    for (NSString *item in files) {
+        if (![item hasPrefix:suitePrefix]) continue;
+        NSString *src = [accountPrefsDir stringByAppendingPathComponent:item];
+        NSString *dst = [sandboxPrefsDir stringByAppendingPathComponent:item];
+        [fm removeItemAtPath:dst error:nil];
+        if ([fm copyItemAtPath:src toPath:dst error:nil]) {
+            restoredSuites++;
+        } else {
+            NSLog(@"[DK] ⚠️ suite 隔离文件恢复失败: %@", item);
+        }
+    }
+    if (restoredSuites > 0) {
+        NSLog(@"[DK] 已恢复 %lu 个子账号 suite 隔离 plist（账号「%@」）",
+              (unsigned long)restoredSuites, accountName);
     }
 }
 

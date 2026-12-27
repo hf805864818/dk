@@ -166,7 +166,27 @@ NSDictionary* DKUnmapKeychainResult(NSDictionary *result) {
     if (account && [account isKindOfClass:[NSString class]] && [account hasPrefix:prefix]) {
         unmappedResult[(__bridge id)kSecAttrAccount] = [account substringFromIndex:prefix.length];
     }
-    
+
+    // label / generic 在查询和写入时也被加了前缀（用于覆盖只用 label/generic
+    // 标识凭证的 SDK），读取时必须对称去掉，否则 FBKeychainItem 等的
+    // genericData 会变成 DK_<account>_<原值>，反序列化/校验失败导致登录态丢失。
+    id label = result[(__bridge id)kSecAttrLabel];
+    if (label && [label isKindOfClass:[NSString class]] && [label hasPrefix:prefix]) {
+        unmappedResult[(__bridge id)kSecAttrLabel] = [label substringFromIndex:prefix.length];
+    }
+
+    id generic = result[(__bridge id)kSecAttrGeneric];
+    if (generic && [generic isKindOfClass:[NSString class]] && [generic hasPrefix:prefix]) {
+        unmappedResult[(__bridge id)kSecAttrGeneric] = [generic substringFromIndex:prefix.length];
+    } else if (generic && [generic isKindOfClass:[NSData class]]) {
+        NSString *genericString = [[NSString alloc] initWithData:generic encoding:NSUTF8StringEncoding];
+        if (genericString && [genericString hasPrefix:prefix]) {
+            NSString *stripped = [genericString substringFromIndex:prefix.length];
+            NSData *strippedData = [stripped dataUsingEncoding:NSUTF8StringEncoding];
+            if (strippedData) unmappedResult[(__bridge id)kSecAttrGeneric] = strippedData;
+        }
+    }
+
     return [unmappedResult copy];
 }
 

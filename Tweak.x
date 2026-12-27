@@ -62,6 +62,7 @@ static NSString* DKGetCurrentBundleID(void) {
 static NSString* const DK_BUNDLE_TRAE       = @"com.stone.solo.cn";
 static NSString* const DK_BUNDLE_WECHAT    = @"com.tencent.xin";
 static NSString* const DK_BUNDLE_MONKEYCODE = @"com.chaitin.baizhi.monkeycode";
+static NSString* const DK_BUNDLE_HATCH      = @"com.facebook.hatch";
 
 static BOOL DKIsMonkeyCode(void) {
     static BOOL checked = NO;
@@ -81,6 +82,20 @@ static BOOL DKIsTRAE(void) {
         checked = YES;
     }
     return isTRAE;
+}
+
+/// Muse / Hatch（com.facebook.hatch）：大量使用 App Group、自定义
+/// NSUserDefaults suite（com.stellaapp.abraTokenStore、
+/// com.hatchapp.hatchAuthLogin、group.com.facebook.hatch 等）以及
+/// 共享 Keychain access group（T84QZS65DQ.platformFamily）。
+static BOOL DKIsHatch(void) {
+    static BOOL checked = NO;
+    static BOOL isHatch = NO;
+    if (!checked) {
+        isHatch = [DKGetCurrentBundleID() isEqualToString:DK_BUNDLE_HATCH];
+        checked = YES;
+    }
+    return isHatch;
 }
 
 /// 内容过滤绕过（DKContentFilterBypass）和 NSURLSession 代理注入
@@ -259,6 +274,44 @@ static void DKCFPreferencesSave(NSMutableDictionary *dict) {
 // 间接触发，此时 DK 自身尚未完全就绪。强制所有 Hook 透传，避免返回 nil 导致 App 崩溃。
 static BOOL _dkStartupGuard = YES;
 
+// 标记通过 initWithSuiteName: 创建、且已经把 suite 名重定向到当前子账号命名空间的
+// NSUserDefaults 实例。此类实例的读写必须走 %orig（由 cfprefsd 直接落到
+// Library/Preferences/__DK_ACCOUNT__<account>__<suite>.plist），不能再被改写到
+// 单一 dk_<bundleID>.plist，否则不同 suite 的同名键（accessToken/userID 等）会互相覆盖。
+static char kDKIsolatedSuiteKey;
+static NSMutableSet<NSString *> *_dkRedirectedSuites = nil;
+static NSObject *_dkRedirectedSuitesLock = nil;
+
+static void DKTrackRedirectedSuite(NSString *suite) {
+    if (suite.length == 0) return;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        _dkRedirectedSuites = [NSMutableSet set];
+        _dkRedirectedSuitesLock = [[NSObject alloc] init];
+    });
+    @synchronized (_dkRedirectedSuitesLock) {
+        [_dkRedirectedSuites addObject:suite];
+    }
+}
+
+/// 在退出 App 前强制让 cfprefsd 把子账号重定向 suite 的数据刷盘，
+/// 否则下一次启动 %ctor 搬移 Library/Preferences 时可能拿到旧文件。
+void DKFlushIsolatedSuiteDefaults(void) {
+    if (!_dkRedirectedSuites) return;
+    NSArray<NSString *> *suites = nil;
+    @synchronized (_dkRedirectedSuitesLock) {
+        suites = [_dkRedirectedSuites allObjects];
+    }
+    for (NSString *suite in suites) {
+        if (original_CFPreferencesAppSynchronize) {
+            original_CFPreferencesAppSynchronize((__bridge CFStringRef)suite);
+        }
+    }
+    if (suites.count > 0) {
+        NSLog(@"[DK] 已刷新 %lu 个隔离 suite 的 cfprefsd 缓存", (unsigned long)suites.count);
+    }
+}
+
 BOOL DKIsStartupGuardActive(void) {
     return _dkStartupGuard;
 }
@@ -275,6 +328,14 @@ static BOOL DKShouldUseOriginalDefaults(void) {
     NSString *designatedDefault = [manager designatedDefaultAccountName];
     if (designatedDefault && [currentAccount isEqualToString:designatedDefault]) return YES;
     return NO;
+}
+
+static BOOL DKShouldPassthroughDefaults(id instance) {
+    if (instance && objc_getAssociatedObject(instance, &kDKIsolatedSuiteKey)) {
+        // suite 名已经在 initWithSuiteName: 中按账号重命名，底层 cfprefsd 隔离已完成。
+        return YES;
+    }
+    return DKShouldUseOriginalDefaults();
 }
 
 // CFPreferences 隔离守卫：与 DKShouldUseOriginalDefaults 逻辑一致，
@@ -312,8 +373,33 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 
 %hook NSUserDefaults
 
+- (instancetype)initWithSuiteName:(NSString *)suitename {
+    DKAccountManager *manager = [DKAccountManager sharedManager];
+    NSString *currentAccount = [manager currentAccountName];
+    NSString *designatedDefault = [manager designatedDefaultAccountName];
+    BOOL isChildAccount = !_dkStartupGuard && !manager.isSwitching && suitename.length > 0 &&
+        ![currentAccount isEqualToString:[manager defaultAccountName]] &&
+        !(designatedDefault && [currentAccount isEqualToString:designatedDefault]);
+
+    NSString *effectiveSuite = suitename;
+    if (isChildAccount) {
+        // 关键：不要只靠方法 Swizzle 拦截 suite 内部读写（不同系统版本可能走
+        // 私有 CFPreferences 路径/不同类簇）。直接把 suite 名改成当前子账号专属域名，
+        // 让 cfprefsd 在文件层面就与默认账号/其他子账号隔离。
+        NSString *safeSuite = [suitename stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+        effectiveSuite = [NSString stringWithFormat:@"__DK_ACCOUNT__%@__%@", currentAccount, safeSuite];
+        DKTrackRedirectedSuite(effectiveSuite);
+    }
+
+    id instance = %orig(effectiveSuite);
+    if (isChildAccount && instance) {
+        objc_setAssociatedObject(instance, &kDKIsolatedSuiteKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return instance;
+}
+
 - (id)objectForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         return %orig;
     }
 
@@ -322,31 +408,31 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (NSString *)stringForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     return [value isKindOfClass:[NSString class]] ? value : nil;
 }
 
 - (NSArray *)arrayForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     return [value isKindOfClass:[NSArray class]] ? value : nil;
 }
 
 - (NSDictionary *)dictionaryForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     return [value isKindOfClass:[NSDictionary class]] ? value : nil;
 }
 
 - (NSData *)dataForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     return [value isKindOfClass:[NSData class]] ? value : nil;
 }
 
 - (NSURL *)URLForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     if ([value isKindOfClass:[NSURL class]]) return value;
     if ([value isKindOfClass:[NSString class]]) return [NSURL URLWithString:value];
@@ -354,31 +440,31 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (BOOL)boolForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : NO;
 }
 
 - (NSInteger)integerForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     return [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : 0;
 }
 
 - (float)floatForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     return [value respondsToSelector:@selector(floatValue)] ? [value floatValue] : 0.0f;
 }
 
 - (double)doubleForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) return %orig;
+    if (DKShouldPassthroughDefaults(self)) return %orig;
     id value = DKReadAccountUserDefault(defaultName);
     return [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 0.0;
 }
 
 - (void)setObject:(id)value forKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -388,7 +474,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (void)setBool:(BOOL)value forKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -396,7 +482,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (void)setInteger:(NSInteger)value forKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -404,7 +490,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (void)setFloat:(float)value forKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -412,7 +498,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (void)setDouble:(double)value forKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -420,7 +506,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (void)setURL:(NSURL *)url forKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -428,7 +514,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (void)removeObjectForKey:(NSString *)defaultName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -438,7 +524,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (BOOL)synchronize {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         return %orig;
     }
 
@@ -450,7 +536,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 }
 
 - (NSDictionary *)dictionaryRepresentation {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         return %orig;
     }
 
@@ -480,7 +566,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 // UserDefaults 域，此方法未被之前的 Hook 覆盖，导致子账号读到
 // 原始 cfprefsd 的数据（而非隔离 plist）。
 - (NSDictionary *)persistentDomainForName:(NSString *)domainName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         return %orig;
     }
     // 非默认账号：从账号独立 plist 读取全部数据
@@ -492,7 +578,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 // setPersistentDomain:forName: 会批量写入整个域，若不拦截，
 // 子账号的数据会被写入原始 cfprefsd，污染默认账号数据。
 - (void)setPersistentDomain:(NSDictionary *)domain forName:(NSString *)domainName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -506,7 +592,7 @@ static BOOL DKShouldUseOriginalCFPreferences(void) {
 // removePersistentDomainForName: 会删除整个域。
 // 若不拦截，子账号会删除原始 cfprefsd 的默认账号数据。
 - (void)removePersistentDomainForName:(NSString *)domainName {
-    if (DKShouldUseOriginalDefaults()) {
+    if (DKShouldPassthroughDefaults(self)) {
         %orig;
         return;
     }
@@ -1024,7 +1110,9 @@ static NSDictionary* DKFilterAuthHeadersForHTTP(NSDictionary *headers) {
 
     // MonkeyCode（React Native）：完全跳过头部注入
     // RN 在 JS 层管理 auth token，HTTPAdditionalHeaders 注入会干扰 API 请求
-    if (DKIsMonkeyCode()) return config;
+    // Hatch/Muse：认证走 Keychain + 自定义 suite，标准 defaults 里的任意键
+    // 被当成 HTTP 头注入会干扰 HatchNetworkStack 的签名/鉴权请求。
+    if (DKIsMonkeyCode() || DKIsHatch()) return config;
 
     DKAccountManager *manager = [DKAccountManager sharedManager];
     NSString *currentAccount = [manager currentAccountName];
@@ -1052,7 +1140,7 @@ static NSDictionary* DKFilterAuthHeadersForHTTP(NSDictionary *headers) {
     if (_dkStartupGuard) return config;
 
     // MonkeyCode（React Native）：完全跳过头部注入
-    if (DKIsMonkeyCode()) return config;
+    if (DKIsMonkeyCode() || DKIsHatch()) return config;
 
     DKAccountManager *manager = [DKAccountManager sharedManager];
     NSString *currentAccount = [manager currentAccountName];
@@ -1261,6 +1349,40 @@ static id hooked_sessionWithConfig(Class cls, SEL sel, NSURLSessionConfiguration
 // ============================================================
 %hook NSFileManager
 
+- (NSURL *)containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
+    NSURL *originalURL = %orig;
+    if (!originalURL) return nil;
+    // 子账号直接拿到映射后的账号专属容器 URL，避免 Hatch 等应用把
+    // App Group 路径缓存后交给 SQLite/NSFileCoordinator 等绕过路径重映射。
+    return DKRemapFileURL(originalURL);
+}
+
+- (BOOL)createDirectoryAtURL:(NSURL *)url
+ withIntermediateDirectories:(BOOL)createIntermediates
+                  attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes
+                       error:(NSError **)error {
+    return %orig(DKRemapFileURL(url), createIntermediates, attributes, error);
+}
+
+- (BOOL)removeItemAtURL:(NSURL *)URL error:(NSError **)error {
+    return %orig(DKRemapFileURL(URL), error);
+}
+
+- (BOOL)copyItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
+    return %orig(DKRemapFileURL(srcURL), DKRemapFileURL(dstURL), error);
+}
+
+- (BOOL)moveItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
+    return %orig(DKRemapFileURL(srcURL), DKRemapFileURL(dstURL), error);
+}
+
+- (NSArray<NSURL *> *)contentsOfDirectoryAtURL:(NSURL *)url
+                   includingPropertiesForKeys:(NSArray<NSURLResourceKey> *)keys
+                                      options:(NSDirectoryEnumerationOptions)mask
+                                        error:(NSError **)error {
+    return %orig(DKRemapFileURL(url), keys, mask, error);
+}
+
 - (BOOL)fileExistsAtPath:(NSString *)path {
     return %orig(DKRemapFilePath(path));
 }
@@ -1278,6 +1400,18 @@ static id hooked_sessionWithConfig(Class cls, SEL sel, NSURLSessionConfiguration
 
 - (NSArray *)contentsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
     return %orig(DKRemapFilePath(path), error);
+}
+
+- (NSArray<NSString *> *)subpathsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
+    return %orig(DKRemapFilePath(path), error);
+}
+
+- (NSDirectoryEnumerator<NSString *> *)enumeratorAtPath:(NSString *)path {
+    return %orig(DKRemapFilePath(path));
+}
+
+- (NSData *)contentsAtPath:(NSString *)path {
+    return %orig(DKRemapFilePath(path));
 }
 
 - (BOOL)copyItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error {
@@ -1492,6 +1626,34 @@ static id hooked_sessionWithConfig(Class cls, SEL sel, NSURLSessionConfiguration
 // 原始 NSUserDefaults 域，App 启动时看不到默认账号登录数据，
 // 自然显示登录页。Hook 安装后再恢复原始域到默认账号存储。
 // ============================================================
+
+// ============================================================
+// Hatch/Muse 专属：METAAppGroup（定义在 HCHNetworkStack.framework）
+// 它的 _containerURL / _userDefaults 可能在 Hook 安装前就已按真实 App Group
+// 初始化并缓存。这里在运行时动态 Hook，确保子账号拿到账号专属容器与隔离 suite。
+// 用运行时判断 + MSHookMessageEx，其他应用不存在该类时完全不影响。
+// ============================================================
+static NSURL *(*original_METAAppGroup_containerURL)(id, SEL);
+static NSUserDefaults *(*original_METAAppGroup_userDefaults)(id, SEL);
+
+static NSURL *hooked_METAAppGroup_containerURL(id self, SEL _cmd) {
+    NSURL *url = original_METAAppGroup_containerURL ? original_METAAppGroup_containerURL(self, _cmd) : nil;
+    if (!url) return nil;
+    return DKRemapFileURL(url);
+}
+
+static NSUserDefaults *hooked_METAAppGroup_userDefaults(id self, SEL _cmd) {
+    if (DKShouldUseOriginalDefaults()) {
+        return original_METAAppGroup_userDefaults ? original_METAAppGroup_userDefaults(self, _cmd) : nil;
+    }
+    NSString *identifier = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("identifier"));
+    if ([identifier isKindOfClass:[NSString class]] && identifier.length > 0) {
+        NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:identifier];
+        if (isolated) return isolated;
+    }
+    return original_METAAppGroup_userDefaults ? original_METAAppGroup_userDefaults(self, _cmd) : nil;
+}
+
 %ctor {
     @autoreleasepool {
         NSString *bundleID = DKGetCurrentBundleID();
@@ -1525,7 +1687,9 @@ static id hooked_sessionWithConfig(Class cls, SEL sel, NSURLSessionConfiguration
         NSLog(@"[DK] DK Multi-Account Tweak v%@ 已加载", DK_VERSION);
         NSLog(@"[DK] 构建时间: %@", DK_BUILD_TIME);
         NSLog(@"[DK] 当前应用: %@%@", bundleID,
-              isWeChat ? @" (微信)" : (DKIsMonkeyCode() ? @" (MonkeyCode)" : @" (TRAE)"));
+              isWeChat ? @" (微信)" :
+              (DKIsMonkeyCode() ? @" (MonkeyCode)" :
+               (DKIsHatch() ? @" (Muse/Hatch)" : @" (TRAE)")));
         NSLog(@"========================================");
 
         // ============================================
@@ -1553,6 +1717,13 @@ static id hooked_sessionWithConfig(Class cls, SEL sel, NSURLSessionConfiguration
         // 不需要清空 NSUserDefaults
         BOOL isNonDefaultAccount = ![currentAccount isEqualToString:defaultAccount] &&
             !(designatedDefault && [currentAccount isEqualToString:designatedDefault]);
+
+        // 默认账号启动时，在 App 初始化 / Keychain Hook 安装前恢复被切走时清空的
+        // 默认账号 Keychain 数据。这样可避免在子账号进程退出前恢复时又被
+        // 子账号的 Hatch 登录逻辑删除或覆盖。
+        if (!isNonDefaultAccount) {
+            [[DKNetworkSessionManager sharedManager] restoreDefaultAccountKeychainAtStartupIfNeeded];
+        }
 
         NSLog(@"[DK] BundleID=%@, 当前账号=%@, 指定默认=%@, 非默认=%@, accountsRoot=%@",
               bundleID, currentAccount, designatedDefault ?: @"无",
@@ -1596,6 +1767,21 @@ static id hooked_sessionWithConfig(Class cls, SEL sel, NSURLSessionConfiguration
         %init(TRAE);
         NSLog(@"[DK] Logos Hook 已安装（%@ 多账号隔离）",
               isWeChat ? @"微信" : (DKIsMonkeyCode() ? @"MonkeyCode" : @"TRAE"));
+
+        // Hatch/Muse：HCHNetworkStack 的 METAAppGroup 缓存了真实 App Group
+        // 容器/NSUserDefaults，补一层运行时 Hook（其他 app 没有该类则跳过）。
+        Class metaAppGroupClass = NSClassFromString(@"METAAppGroup");
+        if (metaAppGroupClass) {
+            MSHookMessageEx(metaAppGroupClass,
+                            @selector(containerURL),
+                            (IMP)hooked_METAAppGroup_containerURL,
+                            (IMP *)&original_METAAppGroup_containerURL);
+            MSHookMessageEx(metaAppGroupClass,
+                            @selector(userDefaults),
+                            (IMP)hooked_METAAppGroup_userDefaults,
+                            (IMP *)&original_METAAppGroup_userDefaults);
+            NSLog(@"[DK] METAAppGroup 容器/suite Hook 已安装");
+        }
 
         // ============================================
         // 第二步：安装 C 函数 Hook（fishhook rebind_symbols）
