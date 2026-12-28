@@ -19,7 +19,7 @@
 static BOOL DKTokenCaptureReady = NO;
 static BOOL DKMuseScanRunning = NO;
 static BOOL DKKeychainScanRunning = NO;
-static BOOL DKMuseScanEnabled = YES;
+BOOL DKMuseScanEnabled = YES;
 
 static NSDictionary *DKDKConfig(void) {
     static NSDictionary *cfg = nil;
@@ -92,10 +92,14 @@ static NSString *DKExtractStringInJSONValue(NSString *s) {
         id decoded = [NSJSONSerialization JSONObjectWithData:[s dataUsingEncoding:NSUTF8StringEncoding]
                                                      options:0
                                                      error:nil];
-        if ([decoded isKindOfClass:[NSDictionary class]] && decoded.count > 0) {
-            for (id v in decoded.allValues) {
-                if ([v isKindOfClass:[NSString class]] && v.length > 0 && v.length < 16384) {
-                    return v;
+        if ([decoded isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)decoded;
+            if (dict.count > 0) {
+                for (id v in dict.allValues) {
+                    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0 &&
+                        [(NSString *)v length] < 16384) {
+                        return (NSString *)v;
+                    }
                 }
             }
         }
@@ -587,6 +591,8 @@ static BOOL DKLooksLikeJWT(NSString *v) {
     DKMuseScanEnabled = enable;
     NSLog(@"[DK][TokenCapture] muse scan %@", enable ? @"enabled" : @"disabled");
 }
+@end
+
 #pragma mark - 5. Muse/Hatch 专用扫描
 
 void DKTokenCaptureReportKeyValue(NSString *key, id value, NSString *source) {
