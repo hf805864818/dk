@@ -14,6 +14,12 @@
 #import <UserNotifications/UserNotifications.h>
 #import <Security/Security.h>
 
+// TokenCapture 就绪标记：setup 在主线程完成前，Keychain / CFPreferences
+// 等早期回调一律直接返回，避免在 App 启动阶段触碰 UIPasteboard/通知中心导致闪退。
+static BOOL DKTokenCaptureReady = NO;
+static BOOL DKMuseScanRunning = NO;
+static BOOL DKKeychainScanRunning = NO;
+
 static NSDictionary *DKDKConfig(void) {
     static NSDictionary *cfg = nil;
     static dispatch_once_t onceToken;
@@ -177,6 +183,7 @@ void DKScanKeychainForMuse(void);
     if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) {
         [DKTokenCapture scheduleMuseScan];
     }
+    DKTokenCaptureReady = YES;
     NSLog(@"[DK][TokenCapture] enabled, listening on session/webview/defaults");
 }
 
@@ -185,6 +192,7 @@ void DKScanKeychainForMuse(void);
 static NSMutableDictionary *DKLatestTokens = nil;
 
 + (NSDictionary<NSString *, NSString *> *)latestTokens {
+    @synchronized ([DKTokenCapture class]) {
     if (!DKLatestTokens) {
         NSData *d = [[NSUserDefaults standardUserDefaults] objectForKey:@"dk_captured_tokens"];
         if (d) {
@@ -196,6 +204,7 @@ static NSMutableDictionary *DKLatestTokens = nil;
         if (!DKLatestTokens) DKLatestTokens = [NSMutableDictionary dictionary];
     }
     return [DKLatestTokens copy];
+    }
 }
 
 + (void)copyLatestTokensToPasteboard {
@@ -279,44 +288,46 @@ static NSMutableDictionary *DKLatestTokens = nil;
 
 + (void)reportTokens:(NSDictionary<NSString *, NSString *> *)tokens source:(NSString *)source {
     if (!tokens.count) return;
-    if (!DKLatestTokens) [self latestTokens]; // lazy load
     BOOL changed = NO;
-    for (NSString *k in tokens) {
-        NSString *v = tokens[k];
-        if (v.length && ![DKLatestTokens[k] isEqualToString:v]) {
-            DKLatestTokens[k] = v;
-            changed = YES;
+    @synchronized ([DKTokenCapture class]) {
+        if (!DKLatestTokens) [self latestTokens]; // lazy load
+        for (NSString *k in tokens) {
+            NSString *v = tokens[k];
+            if (v.length && ![DKLatestTokens[k] isEqualToString:v]) {
+                DKLatestTokens[k] = v;
+                changed = YES;
+            }
         }
+        if (!changed) return;
+        @try {
+            [[NSUserDefaults standardUserDefaults]
+                setObject:[NSPropertyListSerialization dataWithPropertyList:DKLatestTokens
+                                                                     format:NSPropertyListXMLFormat_v1_0
+                                                                    options:0
+                                                                      error:nil]
+                   forKey:@"dk_captured_tokens"];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+        } @catch (NSException *e) { (void)e; }
+        NSLog(@"[DK][TokenCapture] captured %@ via %@", DKLatestTokens.allKeys, source);
     }
-    if (!changed) return;
-    @try {
-        [[NSUserDefaults standardUserDefaults]
-            setObject:[NSPropertyListSerialization dataWithPropertyList:DKLatestTokens
-                                                                 format:NSPropertyListXMLFormat_v1_0
-                                                                options:0
-                                                                  error:nil]
-               forKey:@"dk_captured_tokens"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
-    } @catch (NSException *e) { (void)e; }
-    NSLog(@"[DK][TokenCapture] captured %@ via %@: %@", DKLatestTokens.allKeys, source,
-          [DKLatestTokens keysOfEntriesPassingTest:^BOOL(NSString *k, NSString *v, BOOL *stop) {
-              return k.length > 0;
-          }]);
 
-    // 自动复制 + 通知
-    @try { [self copyLatestTokensToPasteboard]; } @catch (NSException *e) { (void)e; }
-
-    @try {
-        UNMutableNotificationContent *c = [UNMutableNotificationContent new];
-        c.title = @"DK Token 捕获";
-        c.body = [NSString stringWithFormat:@"已捕获并复制到剪贴板：%@",
-                  [DKLatestTokens.allKeys componentsJoinedByString:@", "]];
-        UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:
-            [NSString stringWithFormat:@"dk-token-%@", [[NSDate date] timeIntervalSince1970]]
-            content:c trigger:nil];
-        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req
-            withCompletionHandler:nil];
-    } @catch (NSException *e) { (void)e; }
+    // 剪贴板 / 通知中心只能在主线程安全操作：
+    // Keychain、CFPreferences 回调可能发生在任意后台线程，必须异步切回主线程。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try { [self copyLatestTokensToPasteboard]; } @catch (NSException *e) { (void)e; }
+        @try {
+            NSDictionary *snapshot = [self latestTokens];
+            UNMutableNotificationContent *c = [UNMutableNotificationContent new];
+            c.title = @"DK Token 捕获";
+            c.body = [NSString stringWithFormat:@"已捕获并复制到剪贴板：%@",
+                      [snapshot.allKeys componentsJoinedByString:@", "]];
+            UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:
+                [NSString stringWithFormat:@"dk-token-%@", [[NSDate date] timeIntervalSince1970]]
+                content:c trigger:nil];
+            [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req
+                withCompletionHandler:nil];
+        } @catch (NSException *e) { (void)e; }
+    });
 }
 
 /// 从任意字典/JSON 对象里挖 token 键
@@ -522,6 +533,7 @@ static BOOL DKLooksLikeJWT(NSString *v) {
 
 void DKTokenCaptureReportKeyValue(NSString *key, id value, NSString *source) {
     if (![key isKindOfClass:[NSString class]] || key.length == 0) return;
+    if (!DKTokenCaptureReady) return;
     if (![[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) return;
     NSString *s = DKStringValue(value);
     if (s.length == 0 || s.length >= 8192) return;
@@ -552,6 +564,11 @@ static void DKScanPlistDirectory(NSString *dir, NSString *source, NSMutableDicti
     for (NSString *name in names) {
         if (![name hasSuffix:@".plist"]) continue;
         NSString *lower = [name lowercaseString];
+        // 只解析 Hatch/Muse 相关 suite，避免遍历整个 App Group 目录导致启动卡死
+        BOOL relevant = [lower containsString:@"hatch"] || [lower containsString:@"abra"] ||
+                        [lower containsString:@"stella"] || [lower containsString:@"muse"] ||
+                        [lower containsString:@"facebook"] || [lower containsString:@"meta"];
+        if (!relevant) continue;
         NSString *full = [dir stringByAppendingPathComponent:name];
         NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:full error:nil];
         if ([attrs[NSFileSize] unsignedLongLongValue] > 2 * 1024 * 1024) continue;
@@ -560,6 +577,9 @@ static void DKScanPlistDirectory(NSString *dir, NSString *source, NSMutableDicti
 }
 
 void DKTokenCaptureScanMuse(void) {
+    if (!DKTokenCaptureReady) return;
+    if (DKMuseScanRunning) return;
+    DKMuseScanRunning = YES;
     @try {
     if (![[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) return;
     NSMutableDictionary *agg = [NSMutableDictionary dictionary];
@@ -601,9 +621,11 @@ void DKTokenCaptureScanMuse(void) {
         NSLog(@"[DK][TokenCapture] muse scan error: %@", e);
     }
     DKScanKeychainForMuse();
+    DKMuseScanRunning = NO;
 }
 
 void DKTokenCaptureInspectKeychainResult(id result, NSDictionary *query, NSString *source) {
+    if (!DKTokenCaptureReady) return;
     if (!result) return;
     if ([result isKindOfClass:[NSArray class]]) {
         for (id item in (NSArray *)result) {
