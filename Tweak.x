@@ -2460,11 +2460,19 @@ void DKScanKeychainForMuse(void) {
         id obj = (__bridge_transfer id)result;
         if ([obj isKindOfClass:[NSArray class]]) {
             for (id item in (NSArray *)obj) {
+                if ([item isKindOfClass:[NSDictionary class]] &&
+                    !DKKeychainResultMatchesCurrentAccount((NSDictionary *)item)) {
+                    continue;
+                }
                 @try {
                     DKTokenCaptureInspectKeychainResult(item, item, @"keychain-scan");
                 } @catch (NSException *e) { (void)e; }
             }
         } else {
+            if ([obj isKindOfClass:[NSDictionary class]] &&
+                !DKKeychainResultMatchesCurrentAccount((NSDictionary *)obj)) {
+                continue;
+            }
             @try {
                 DKTokenCaptureInspectKeychainResult(obj, obj, @"keychain-scan");
             } @catch (NSException *e) { (void)e; }
