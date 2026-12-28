@@ -40,7 +40,7 @@ dk_FILES = Tweak.x \
            DKTaskCleaner.m \
            DKWeChatAntiDetect.m \
            DKWeChatJailBreakHook.m \
-           fishhook/fishhook.c DKTokenCapture.m dk_osstub.c
+           fishhook/fishhook.c DKTokenCapture.m DKPlatformCompat.m dk_osstub.c
 
 # 编译选项 — 版本号作为预处理器宏注入
 dk_CFLAGS = -fobjc-arc -Wno-error -I. \
