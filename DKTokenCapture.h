@@ -30,11 +30,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// 从 Keychain 查询/写入字典中挖掘 Muse token（由 Tweak.x 的 SecItem hook 调用）
 void DKTokenCaptureInspectKeychainResult(id result, NSDictionary *query, NSString *source);
 
+/// 开关定时 Muse 扫描（菜单“设置”里可切换；默认开启）。
+extern BOOL DKMuseScanEnabled;
+/// 立即启动一次 Muse 扫描（菜单“刷新”用）。
+void DKTokenCaptureScanMuse(void);
+
 /// 单个键值命中 Muse/Hatch token 时立即上报（UserDefaults / CFPreferences hook 调用）
 void DKTokenCaptureReportKeyValue(NSString *key, id value, NSString *source);
 
-/// 立即扫描 Muse/Hatch 的 suite plist 与 Keychain（菜单“刷新”/定时器调用）
-void DKTokenCaptureScanMuse(void);
+/// 开关定时 Muse 扫描（菜单“设置”里可切换）。
+// 注意：在 .h 里声明为 C 函数，Tweak.x 通过 [DKTokenCapture DKToggleMuseScan:YES] 调用
+extern void DKToggleMuseScan(BOOL enable);
 
 @end
 
