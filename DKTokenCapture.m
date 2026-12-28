@@ -238,14 +238,17 @@ static NSMutableDictionary *DKLatestTokens = nil;
         NSString *v = tokens[key];
         if ([v isKindOfClass:[NSString class]] && [v hasPrefix:@"muse-"]) return v;
     }
-    // 最后兜底：Hatch 进程里捕获到的任意非空 token 值（按长度降序，优先长会话 token）
-    NSArray<NSString *> *sortedKeys = [tokens.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        return [tokens[b] length] > [tokens[a] length] ? NSOrderedAscending : NSOrderedDescending;
-    }];
-    for (NSString *key in sortedKeys) {
-        NSString *v = tokens[key];
-        if ([v isKindOfClass:[NSString class]] && v.length >= 16 && ![v hasPrefix:@"dk_"] &&
-            ![key hasPrefix:@"dk_"]) return v;
+    // 最后兜底：只返回 Hatch 进程里捕获到的、看起来像 Muse 凭据的值
+    // 不再无条件返回任意长度 >=16 的 token（会把其他 App 的 token 误当 Muse API Key）
+    if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) {
+        NSArray<NSString *> *sortedKeys = [tokens.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            return [tokens[b] length] > [tokens[a] length] ? NSOrderedAscending : NSOrderedDescending;
+        }];
+        for (NSString *key in sortedKeys) {
+            NSString *v = tokens[key];
+            if ([v isKindOfClass:[NSString class]] && v.length >= 16 && ![v hasPrefix:@"dk_"] &&
+                ![key hasPrefix:@"dk_"]) return v;
+        }
     }
     return nil;
 }
@@ -266,10 +269,12 @@ static NSMutableDictionary *DKLatestTokens = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         [[self class] scanAllWebViews];
         [[self class] scanAllCookies];
-        if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) {
-            DKTokenCaptureScanMuse();
-        }
     });
+    if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) {
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            DKTokenCaptureScanMuse();
+        });
+    }
 }
 
 + (void)reportTokens:(NSDictionary<NSString *, NSString *> *)tokens source:(NSString *)source {
