@@ -38,9 +38,8 @@ void DKTokenCaptureScanMuse(void);
 /// 单个键值命中 Muse/Hatch token 时立即上报（UserDefaults / CFPreferences hook 调用）
 void DKTokenCaptureReportKeyValue(NSString *key, id value, NSString *source);
 
-/// 开关定时 Muse 扫描（菜单“设置”里可切换）。
-// 注意：在 .h 里声明为 C 函数，Tweak.x 通过 [DKTokenCapture DKToggleMuseScan:YES] 调用
-extern void DKToggleMuseScan(BOOL enable);
+/// 开关定时 Muse 扫描（菜单“设置”里可切换；默认开启）。
++ (void)DKToggleMuseScan:(BOOL)enable;
 
 @end
 
