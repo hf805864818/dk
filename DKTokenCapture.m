@@ -380,7 +380,7 @@ static NSMutableDictionary *DKLatestTokens = nil;
             c.body = [NSString stringWithFormat:@"已捕获并复制到剪贴板：%@",
                       [snapshot.allKeys componentsJoinedByString:@", "]];
             UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:
-                [NSString stringWithFormat:@"dk-token-%@", [[NSDate date] timeIntervalSince1970]]
+                [NSString stringWithFormat:@"dk-token-%.0f", [[NSDate date] timeIntervalSince1970]]
                 content:c trigger:nil];
             [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req
                 withCompletionHandler:nil];
