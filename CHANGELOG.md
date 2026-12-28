@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.123] - 2026-12-28
+
+- 77944c0 fix(muse): only scan keychain items belonging to current account
+- e502208 feat(muse): capture Muse/Hatch API key and add copy button in Token viewer
+
+
 ## [1.0.122] - 2026-12-27
 
 - dada7ee ci: use Intel macOS runner to avoid arm64 queue
