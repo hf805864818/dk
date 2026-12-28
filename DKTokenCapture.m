@@ -176,7 +176,6 @@ void DKScanKeychainForMuse(void);
     [DKTokenCapture scheduleCookieScan];
     if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) {
         [DKTokenCapture scheduleMuseScan];
-        DKTokenCaptureScanMuse();
     }
     NSLog(@"[DK][TokenCapture] enabled, listening on session/webview/defaults");
 }
@@ -285,30 +284,34 @@ static NSMutableDictionary *DKLatestTokens = nil;
         }
     }
     if (!changed) return;
-    [[NSUserDefaults standardUserDefaults]
-        setObject:[NSPropertyListSerialization dataWithPropertyList:DKLatestTokens
-                                                             format:NSPropertyListXMLFormat_v1_0
-                                                            options:0
-                                                              error:nil]
-           forKey:@"dk_captured_tokens"];
-    [[NSUserDefaults standardUserDefaults] synchronize];
+    @try {
+        [[NSUserDefaults standardUserDefaults]
+            setObject:[NSPropertyListSerialization dataWithPropertyList:DKLatestTokens
+                                                                 format:NSPropertyListXMLFormat_v1_0
+                                                                options:0
+                                                                  error:nil]
+               forKey:@"dk_captured_tokens"];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+    } @catch (NSException *e) { (void)e; }
     NSLog(@"[DK][TokenCapture] captured %@ via %@: %@", DKLatestTokens.allKeys, source,
           [DKLatestTokens keysOfEntriesPassingTest:^BOOL(NSString *k, NSString *v, BOOL *stop) {
               return k.length > 0;
           }]);
 
     // 自动复制 + 通知
-    [self copyLatestTokensToPasteboard];
+    @try { [self copyLatestTokensToPasteboard]; } @catch (NSException *e) { (void)e; }
 
-    UNMutableNotificationContent *c = [UNMutableNotificationContent new];
-    c.title = @"DK Token 捕获";
-    c.body = [NSString stringWithFormat:@"已捕获并复制到剪贴板：%@",
-              [DKLatestTokens.allKeys componentsJoinedByString:@", "]];
-    UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:
-        [NSString stringWithFormat:@"dk-token-%@", [[NSDate date] timeIntervalSince1970]]
-        content:c trigger:nil];
-    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req
-        withCompletionHandler:nil];
+    @try {
+        UNMutableNotificationContent *c = [UNMutableNotificationContent new];
+        c.title = @"DK Token 捕获";
+        c.body = [NSString stringWithFormat:@"已捕获并复制到剪贴板：%@",
+                  [DKLatestTokens.allKeys componentsJoinedByString:@", "]];
+        UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:
+            [NSString stringWithFormat:@"dk-token-%@", [[NSDate date] timeIntervalSince1970]]
+            content:c trigger:nil];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req
+            withCompletionHandler:nil];
+    } @catch (NSException *e) { (void)e; }
 }
 
 /// 从任意字典/JSON 对象里挖 token 键
@@ -502,7 +505,7 @@ static BOOL DKLooksLikeJWT(NSString *v) {
 
 // 定时扫描（仅 Hatch/Muse 进程）
 + (void)scheduleMuseScan {
-    [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *t) {
+    [NSTimer scheduledTimerWithTimeInterval:30.0 repeats:YES block:^(NSTimer *t) {
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             DKTokenCaptureScanMuse();
         });
@@ -519,7 +522,9 @@ void DKTokenCaptureReportKeyValue(NSString *key, id value, NSString *source) {
     if (s.length == 0 || s.length >= 8192) return;
     if (!DKIsMuseTokenKey(key) && !DKLooksLikeMuseKey(key, s)) return;
     NSDictionary *found = @{ key: s };
-    [DKTokenCapture reportTokens:found source:source ?: @"muse-defaults"];
+    @try {
+        [DKTokenCapture reportTokens:found source:source ?: @"muse-defaults"];
+    } @catch (NSException *e) { (void)e; }
 }
 
 /// 读取一个 plist 文件并挖 Muse token
@@ -550,6 +555,7 @@ static void DKScanPlistDirectory(NSString *dir, NSString *source, NSMutableDicti
 }
 
 void DKTokenCaptureScanMuse(void) {
+    @try {
     if (![[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) return;
     NSMutableDictionary *agg = [NSMutableDictionary dictionary];
     NSString *home = NSHomeDirectory();
@@ -579,12 +585,15 @@ void DKTokenCaptureScanMuse(void) {
         for (NSString *uuid in uuids) {
             NSString *sp = [shared stringByAppendingPathComponent:
                             [uuid stringByAppendingPathComponent:@"Library/Preferences"]];
-            DKScanPlistDirectory(sp, @"muse-account-appgroup-prefs", agg);
+        DKScanPlistDirectory(sp, @"muse-account-appgroup-prefs", agg);
         }
     }
 
     if (agg.count) {
         [DKTokenCapture reportTokens:agg source:@"muse-plist"];
+    }
+    } @catch (NSException *e) {
+        NSLog(@"[DK][TokenCapture] muse scan error: %@", e);
     }
     DKScanKeychainForMuse();
 }
@@ -639,10 +648,13 @@ void DKTokenCaptureInspectKeychainResult(id result, NSDictionary *query, NSStrin
             NSData *data = (NSData *)rawData;
             // 尝试把 Keychain 二进制/JSON/plist 数据解析成字典再挖
             if (data.length > 2 && data.length < 256 * 1024) {
-                id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                if (!parsed) {
-                    parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
-                }
+                id parsed = nil;
+                @try {
+                    parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if (!parsed) {
+                        parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+                    }
+                } @catch (NSException *e) { (void)e; }
                 if ([parsed isKindOfClass:[NSDictionary class]] || [parsed isKindOfClass:[NSArray class]]) {
                     NSDictionary *nested = DKMineMuseTokens(parsed, 0);
                     for (NSString *k in nested) agg[k] = nested[k];

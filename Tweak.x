@@ -2560,6 +2560,7 @@ static void hooked_CFPreferencesSetValue(CFStringRef key, CFPropertyListRef valu
                                           CFStringRef applicationID, CFStringRef userName, CFStringRef hostName) {
     @try { DKTokenCaptureReportKeyValue((__bridge NSString *)key, (__bridge id)value, @"cfpreferences"); } @catch (NSException *e) { (void)e; }
     if (DKShouldUseOriginalCFPreferences()) {
+    if (DKShouldUseOriginalCFPreferences()) {
         original_CFPreferencesSetValue(key, value, applicationID, userName, hostName);
         return;
     }
