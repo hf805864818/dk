@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.124] - 2026-12-28
+
+- 18c19bd fix(muse): add readiness gate and main-thread UI marshaling to token capture
+- 6d26c6f fix(muse): scope fallback key to Hatch process and move rescan scan off main thread
+- 15b417a fix(muse): remove duplicated CFPreferences guard introduced during crash fix
+- baedf0a fix(muse): prevent startup crash in token capture by adding exception guards and reducing scan frequency
+
+
 ## [1.0.123] - 2026-12-28
 
 - 77944c0 fix(muse): only scan keychain items belonging to current account
