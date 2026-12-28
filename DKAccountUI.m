@@ -1493,6 +1493,7 @@ static char kDKBadgeLabelKey;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSDictionary *tokens = [DKTokenCapture latestTokens];
         NSMutableString *msg = [NSMutableString string];
+        NSString *museKey = [DKTokenCapture museAPIKey];
         if (tokens.count == 0) {
             [msg appendString:@"尚未捕获到 Token。\n登录账号后 3~5 秒内会自动捕获（来源：网络响应 / WebView / 本地存储 / Keychain），捕获后自动写入剪贴板并弹通知。"];
         } else {
@@ -1500,10 +1501,24 @@ static char kDKBadgeLabelKey;
                 NSString *shown = v.length > 64 ? [[v substringToIndex:64] stringByAppendingString:@"…"] : v;
                 [msg appendFormat:@"%@ = %@\n\n", k, shown];
             }];
+            if (museKey.length) {
+                [msg appendFormat:@"\nMuse API Key：%@\n", museKey];
+            }
         }
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"DK Token 捕获"
                                                                        message:msg
                                                                 preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"🔑 复制 Muse API Key"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            NSString *v = [DKTokenCapture museAPIKey];
+            if (v.length) {
+                [UIPasteboard generalPasteboard].string = v;
+                [self _showToast:@"已复制 Muse API Key"];
+            } else {
+                [self _showToast:@"未捕获到 Muse API Key，请先登录 Muse 账号后点刷新"];
+            }
+        }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"📋 复制完整 Token"
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *a) {

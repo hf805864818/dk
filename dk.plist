@@ -30,6 +30,6 @@
         // 登录后自动捕获 Access Token / Refresh Token 并写入剪贴板
         EnableTokenCapture = true;
         // 命中这些 key 时触发捕获（大小写不敏感，子串匹配）
-        TokenKeys = ("access_token", "refresh_token", "accessToken", "refreshToken", "Authorization", "id_token", "auth_token", "raccoon_token", "raccoon_refresh_token", "visitor_token", "office_identity");
+        TokenKeys = ("access_token", "refresh_token", "accessToken", "refreshToken", "Authorization", "id_token", "auth_token", "raccoon_token", "raccoon_refresh_token", "visitor_token", "office_identity", "hch_session_abra_token", "hch_session_abra_user_id", "hch_session_meta_account_id", "abraToken", "abra_token", "abraAccessToken", "abraRefreshToken", "abraUserID", "abraDeviceAppFbid", "frl_access_token", "meta_access_token", "device_access_token", "hatch_sess", "hatch_native_auth_device", "muse_api_key", "museApiKey");
     };
 }

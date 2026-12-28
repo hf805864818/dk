@@ -12,12 +12,54 @@
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 #import <UserNotifications/UserNotifications.h>
+#import <Security/Security.h>
+
+static NSDictionary *DKDKConfig(void) {
+    static NSDictionary *cfg = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *path = [[NSBundle mainBundle] pathForResource:@"dk" ofType:@"plist"];
+        if (!path) {
+            for (NSString *candidate in @[@"/Library/MobileSubstrate/DynamicLibraries/dk.plist",
+                                          @"/var/jb/Library/MobileSubstrate/DynamicLibraries/dk.plist"]) {
+                if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) { path = candidate; break; }
+            }
+        }
+        if (path) {
+            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+            if ([plist isKindOfClass:[NSDictionary class]]) cfg = plist[@"DKConfig"];
+        }
+        if (![cfg isKindOfClass:[NSDictionary class]]) cfg = @{};
+    });
+    return cfg;
+}
 
 static NSArray<NSString *> *DKTokenKeys(void) {
-    NSArray *cfg = [[NSUserDefaults standardUserDefaults] arrayForKey:@"TokenKeys"];
-    if (cfg.count) return cfg;
-    return @[@"access_token", @"refresh_token", @"accessToken", @"refreshToken",
-             @"Authorization", @"id_token", @"auth_token"];
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableArray<NSString *> *all = [NSMutableArray arrayWithArray:@[
+            @"access_token", @"refresh_token", @"accessToken", @"refreshToken",
+            @"Authorization", @"id_token", @"auth_token",
+            // Muse/Hatch（com.facebook.hatch）
+            @"hch_session_abra_token", @"hch_session_abra_user_id",
+            @"abraToken", @"abra_token", @"abraAccessToken", @"abraRefreshToken",
+            @"abraUserID", @"abraDeviceAppFbid", @"hch_session_meta_account_id",
+            @"frl_access_token", @"meta_access_token", @"device_access_token",
+            @"hatch_sess", @"hatch_native_auth_device", @"hatch_vml", @"hatch_gw",
+            @"muse_api_key", @"museApiKey"
+        ]];
+        NSArray *cfg = DKDKConfig()[@"TokenKeys"];
+        if (!cfg.count) cfg = [[NSUserDefaults standardUserDefaults] arrayForKey:@"TokenKeys"];
+        for (id item in cfg) {
+            if ([item isKindOfClass:[NSString class]] && ![(NSString *)item hasPrefix:@"dk_"] &&
+                ![all containsObject:item]) {
+                [all addObject:item];
+            }
+        }
+        keys = [all copy];
+    });
+    return keys;
 }
 
 static BOOL DKIsTokenKey(NSString *key) {
@@ -37,10 +79,78 @@ static NSString *DKStringValue(id v) {
     return nil;
 }
 
+// ============================================================
+// Muse/Hatch 专用键值
+// ============================================================
+static NSArray<NSString *> *DKMuseTokenKeys(void) {
+    return @[@"hch_session_abra_token", @"abraToken", @"abra_token",
+             @"abraAccessToken", @"abraRefreshToken", @"abraUserID",
+             @"abraDeviceAppFbid", @"hch_session_abra_user_id",
+             @"hch_session_meta_account_id", @"frl_access_token",
+             @"meta_access_token", @"device_access_token",
+             @"accessToken", @"access_token", @"refreshToken", @"refresh_token",
+             @"id_token", @"auth_token", @"Authorization", @"bearerToken",
+             @"hatch_sess", @"hatch_native_auth_device", @"hatch_vml", @"hatch_gw",
+             @"muse_api_key", @"museApiKey"];
+}
+
+static BOOL DKIsMuseTokenKey(NSString *key) {
+    if (![key isKindOfClass:[NSString class]] || key.length == 0) return NO;
+    NSString *lower = [key lowercaseString];
+    if ([lower containsString:@"abra"]) return YES;
+    for (NSString *k in DKMuseTokenKeys()) {
+        if ([lower containsString:[k lowercaseString]]) return YES;
+    }
+    return NO;
+}
+
+static BOOL DKLooksLikeMuseKey(NSString *key, NSString *value) {
+    if (![value isKindOfClass:[NSString class]] || value.length == 0 || value.length > 8192) return NO;
+    if ([value hasPrefix:@"muse-"]) return YES;
+    if (key && DKIsMuseTokenKey(key)) return YES;
+    return NO;
+}
+
+/// 从任意 JSON/plist 对象中递归挖 Muse/Hatch token。
+/// 注意：Hatch 的 token 多为非 JWT（如 hch_session_abra_token），
+/// 所以不能只依赖 DKLooksLikeJWT，必须同时按键名匹配。
+static NSDictionary *DKMineMuseTokens(id obj, NSUInteger depth) {
+    NSMutableDictionary *found = [NSMutableDictionary dictionary];
+    if (depth > 4 || obj == nil) return found;
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dictObj = (NSDictionary *)obj;
+        for (id rawKey in dictObj) {
+            if (![rawKey isKindOfClass:[NSString class]]) continue;
+            NSString *k = (NSString *)rawKey;
+            id v = dictObj[rawKey];
+            // 只收集 Muse/Hatch 相关键；通用 accessToken 只在 Muse/Hatch 进程内收集
+            if (DKIsMuseTokenKey(k) || DKLooksLikeMuseKey(k, DKStringValue(v))) {
+                NSString *s = DKStringValue(v);
+                if (s.length && s.length < 8192) found[k] = s;
+            }
+            if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
+                NSDictionary *nested = DKMineMuseTokens(v, depth + 1);
+                for (NSString *nk in nested) found[nk] = nested[nk];
+            }
+        }
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)obj) {
+            NSDictionary *nested = DKMineMuseTokens(item, depth + 1);
+            for (NSString *nk in nested) found[nk] = nested[nk];
+        }
+    }
+    return found;
+}
+
+void DKTokenCaptureScanMuse(void);
+void DKTokenCaptureInspectKeychainResult(id result, NSDictionary *query, NSString *source);
+void DKScanKeychainForMuse(void);
+
 @interface DKTokenCapture ()
 + (void)scheduleCookieScan;
 + (void)scanAllCookies;
 + (void)scanWebViewCookies;
++ (void)scheduleMuseScan;
 + (void)collectWebViews:(UIView *)view into:(NSMutableArray *)out;
 @end
 
@@ -54,14 +164,8 @@ static NSString *DKStringValue(id v) {
 }
 
 - (void)setup {
-    BOOL enabled = [[NSUserDefaults standardUserDefaults] boolForKey:@"EnableTokenCapture"];
-    // dk.plist 的 DKConfig 键未显式写入 standardUserDefaults 时默认 YES
-    NSDictionary *cfg = nil;
-    // 兼容：EnableTokenCapture 缺省时启用
-    if (![[NSUserDefaults standardUserDefaults] objectForKey:@"EnableTokenCapture"] && enabled == NO) {
-        // 无法从 plist 读到时保守启用
-        enabled = YES;
-    }
+    id cfgValue = DKDKConfig()[@"EnableTokenCapture"];
+    BOOL enabled = cfgValue ? [cfgValue boolValue] : YES;
     if (!enabled) {
         NSLog(@"[DK][TokenCapture] disabled by config");
         return;
@@ -70,6 +174,10 @@ static NSString *DKStringValue(id v) {
     [self swizzleWebView];
     [self scheduleDefaultsScan];
     [DKTokenCapture scheduleCookieScan];
+    if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) {
+        [DKTokenCapture scheduleMuseScan];
+        DKTokenCaptureScanMuse();
+    }
     NSLog(@"[DK][TokenCapture] enabled, listening on session/webview/defaults");
 }
 
@@ -102,6 +210,47 @@ static NSMutableDictionary *DKLatestTokens = nil;
     NSLog(@"[DK][TokenCapture] copied %lu keys to pasteboard", (unsigned long)tokens.count);
 }
 
++ (nullable NSString *)museAPIKey {
+    NSDictionary *tokens = [self latestTokens];
+    NSArray *priority = @[
+        @"hch_session_abra_token", @"abraAccessToken", @"abraToken", @"abra_token",
+        @"muse_api_key", @"museApiKey",
+        @"abraRefreshToken", @"abraUserID", @"abraDeviceAppFbid",
+        @"hch_session_abra_user_id", @"hch_session_meta_account_id",
+        @"meta_access_token", @"device_access_token", @"frl_access_token",
+        @"hatch_sess", @"accessToken", @"access_token", @"refreshToken",
+        @"refresh_token", @"id_token", @"auth_token", @"Authorization"
+    ];
+    for (NSString *key in priority) {
+        NSString *v = tokens[key];
+        if ([v isKindOfClass:[NSString class]] && v.length) return v;
+    }
+    // 大小写不敏感 + 模糊匹配
+    for (NSString *key in tokens) {
+        NSString *lower = [key lowercaseString];
+        if ([lower containsString:@"abra"] || [lower containsString:@"muse"] ||
+            [lower containsString:@"apikey"] || [lower containsString:@"access_token"] ||
+            [lower containsString:@"accesstoken"]) {
+            NSString *v = tokens[key];
+            if ([v isKindOfClass:[NSString class]] && v.length) return v;
+        }
+    }
+    for (NSString *key in tokens) {
+        NSString *v = tokens[key];
+        if ([v isKindOfClass:[NSString class]] && [v hasPrefix:@"muse-"]) return v;
+    }
+    // 最后兜底：Hatch 进程里捕获到的任意非空 token 值（按长度降序，优先长会话 token）
+    NSArray<NSString *> *sortedKeys = [tokens.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [tokens[b] length] > [tokens[a] length] ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    for (NSString *key in sortedKeys) {
+        NSString *v = tokens[key];
+        if ([v isKindOfClass:[NSString class]] && v.length >= 16 && ![v hasPrefix:@"dk_"] &&
+            ![key hasPrefix:@"dk_"]) return v;
+    }
+    return nil;
+}
+
 + (void)rescanNow {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *all = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
@@ -118,6 +267,9 @@ static NSMutableDictionary *DKLatestTokens = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         [[self class] scanAllWebViews];
         [[self class] scanAllCookies];
+        if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) {
+            DKTokenCaptureScanMuse();
+        }
     });
 }
 
@@ -347,8 +499,188 @@ static BOOL DKLooksLikeJWT(NSString *v) {
         }
     }
 }
+
+// 定时扫描（仅 Hatch/Muse 进程）
++ (void)scheduleMuseScan {
+    [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *t) {
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            DKTokenCaptureScanMuse();
+        });
+    }];
+}
 @end
 
+#pragma mark - 5. Muse/Hatch 专用扫描
+
+void DKTokenCaptureReportKeyValue(NSString *key, id value, NSString *source) {
+    if (![key isKindOfClass:[NSString class]] || key.length == 0) return;
+    if (![[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) return;
+    NSString *s = DKStringValue(value);
+    if (s.length == 0 || s.length >= 8192) return;
+    if (!DKIsMuseTokenKey(key) && !DKLooksLikeMuseKey(key, s)) return;
+    NSDictionary *found = @{ key: s };
+    [DKTokenCapture reportTokens:found source:source ?: @"muse-defaults"];
+}
+
+/// 读取一个 plist 文件并挖 Muse token
+static void DKScanPlistFile(NSString *path, NSString *source, NSMutableDictionary *agg) {
+    if (path.length == 0) return;
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (![dict isKindOfClass:[NSDictionary class]] || dict.count == 0) return;
+    NSDictionary *found = DKMineMuseTokens(dict, 0);
+    if (found.count) {
+        @synchronized (agg) {
+            [agg addEntriesFromDictionary:found];
+        }
+    }
+}
+
+/// 枚举目录下的 plist（不递归子目录，避免扫到无关缓存）
+static void DKScanPlistDirectory(NSString *dir, NSString *source, NSMutableDictionary *agg) {
+    if (dir.length == 0) return;
+    NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *name in names) {
+        if (![name hasSuffix:@".plist"]) continue;
+        NSString *lower = [name lowercaseString];
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:full error:nil];
+        if ([attrs[NSFileSize] unsignedLongLongValue] > 2 * 1024 * 1024) continue;
+        DKScanPlistFile(full, source, agg);
+    }
+}
+
+void DKTokenCaptureScanMuse(void) {
+    if (![[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.facebook.hatch"]) return;
+    NSMutableDictionary *agg = [NSMutableDictionary dictionary];
+    NSString *home = NSHomeDirectory();
+    NSString *prefs = [home stringByAppendingPathComponent:@"Library/Preferences"];
+    DKScanPlistDirectory(prefs, @"muse-prefs", agg);
+
+    // App Group 共享容器里的 preferences（默认账号直接读；子账号由 DK 路径映射到账号目录）
+    NSString *sharedRoot = @"/private/var/mobile/Containers/Shared/AppGroup";
+    NSArray<NSString *> *groups = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:sharedRoot error:nil];
+    for (NSString *uuid in groups) {
+        NSString *p = [sharedRoot stringByAppendingPathComponent:
+                       [uuid stringByAppendingPathComponent:@"Library/Preferences"]];
+        DKScanPlistDirectory(p, @"muse-appgroup-prefs", agg);
+    }
+
+    // DK 账号目录（子账号隔离 suite）
+    NSString *accountsRoot = [home stringByAppendingPathComponent:@"Documents/DKAccounts"];
+    NSArray<NSString *> *accounts = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:accountsRoot error:nil];
+    for (NSString *acct in accounts) {
+        NSString *p = [accountsRoot stringByAppendingPathComponent:
+                       [acct stringByAppendingPathComponent:@"Library/Preferences"]];
+        DKScanPlistDirectory(p, @"muse-account-prefs", agg);
+        // 子账号 App Group 共享容器（DK 映射后的 SharedAppGroup/<UUID>/Library/Preferences）
+        NSString *shared = [accountsRoot stringByAppendingPathComponent:
+                            [acct stringByAppendingPathComponent:@"SharedAppGroup"]];
+        NSArray<NSString *> *uuids = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:shared error:nil];
+        for (NSString *uuid in uuids) {
+            NSString *sp = [shared stringByAppendingPathComponent:
+                            [uuid stringByAppendingPathComponent:@"Library/Preferences"]];
+            DKScanPlistDirectory(sp, @"muse-account-appgroup-prefs", agg);
+        }
+    }
+
+    if (agg.count) {
+        [DKTokenCapture reportTokens:agg source:@"muse-plist"];
+    }
+    DKScanKeychainForMuse();
+}
+
+void DKTokenCaptureInspectKeychainResult(id result, NSDictionary *query, NSString *source) {
+    if (!result) return;
+    if ([result isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)result) {
+            DKTokenCaptureInspectKeychainResult(item, query, source);
+        }
+        return;
+    }
+    NSMutableDictionary *agg = [NSMutableDictionary dictionary];
+    // 结果可能是 NSDictionary（含 kSecValueData）或 NSData/NSString
+    if ([result isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)result;
+        // 收集 service/account/label/generic 作为键名提示，优先命中 Muse 关键字的
+        NSMutableArray<NSString *> *hints = [NSMutableArray array];
+        for (id k in @[ (__bridge id)kSecAttrService, (__bridge id)kSecAttrAccount,
+                        (__bridge id)kSecAttrLabel, (__bridge id)kSecAttrGeneric ]) {
+            id v = query ? query[k] : nil;
+            if (!v) v = dict[k];
+            NSString *s = DKStringValue(v);
+            if (s.length && s.length < 256 && ![hints containsObject:s]) [hints addObject:s];
+        }
+        NSString *hint = nil;
+        for (NSString *h in hints) {
+            if (DKIsMuseTokenKey(h)) { hint = h; break; }
+        }
+        if (!hint.length && hints.count) hint = hints.firstObject;
+
+        // 判断这个 Keychain 项是否属于 Hatch/Muse（service/account/label/generic 任一命中）
+        BOOL museItem = NO;
+        for (NSString *h in hints) {
+            NSString *lower = [h lowercaseString];
+            if ([lower containsString:@"hatch"] || [lower containsString:@"abra"] ||
+                [lower containsString:@"stella"] || [lower containsString:@"muse"] ||
+                [lower containsString:@"com.facebook.graph"] ||
+                [lower containsString:@"platformfamily"] ||
+                [lower containsString:@"appgrouptokenshare"]) {
+                museItem = YES;
+                break;
+            }
+        }
+
+        NSDictionary *found = DKMineMuseTokens(dict, 0);
+        for (NSString *k in found) agg[k] = found[k];
+
+        id rawData = dict[(__bridge id)kSecValueData];
+        NSString *valueData = DKStringValue(rawData);
+        if ([rawData isKindOfClass:[NSData class]]) {
+            NSData *data = (NSData *)rawData;
+            // 尝试把 Keychain 二进制/JSON/plist 数据解析成字典再挖
+            if (data.length > 2 && data.length < 256 * 1024) {
+                id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (!parsed) {
+                    parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+                }
+                if ([parsed isKindOfClass:[NSDictionary class]] || [parsed isKindOfClass:[NSArray class]]) {
+                    NSDictionary *nested = DKMineMuseTokens(parsed, 0);
+                    for (NSString *k in nested) agg[k] = nested[k];
+                }
+            }
+        }
+        if (valueData.length && valueData.length < 8192) {
+            NSString *keyName = hint.length ? hint : @"keychain-value";
+            BOOL hit = DKIsMuseTokenKey(keyName) || DKLooksLikeMuseKey(keyName, valueData) ||
+                [valueData hasPrefix:@"muse-"] || [valueData containsString:@"abra"] ||
+                (hint && [hint lowercaseString].length && DKIsMuseTokenKey(hint)) ||
+                (museItem && valueData.length >= 16);
+            if (hit) {
+                agg[keyName] = valueData;
+                if (hint && ![keyName isEqualToString:hint]) agg[hint] = valueData;
+            }
+        }
+        // 多个 hint 都带上（方便用户在 Token 列表里认出）
+        if (valueData.length && valueData.length < 8192) {
+            for (NSString *h in hints) {
+                if (DKIsMuseTokenKey(h) && !agg[h]) agg[h] = valueData;
+            }
+        }
+    } else {
+        NSString *s = DKStringValue(result);
+        if (s.length && s.length < 8192 &&
+            ([s hasPrefix:@"muse-"] || [s containsString:@"abra"] || DKLooksLikeJWT(s))) {
+            agg[@"keychain-value"] = s;
+        }
+    }
+    // 清理空值
+    for (NSString *k in [agg allKeys]) {
+        if ([agg[k] length] == 0) [agg removeObjectForKey:k];
+    }
+    if (agg.count) {
+        [DKTokenCapture reportTokens:agg source:source ?: @"keychain"];
+    }
+}
 
 // ============================================================
 // 4. Keychain 接入说明（复用 Tweak.x 已有 hook，无需改 DKKeychainHook.m）
