@@ -1495,7 +1495,7 @@ static char kDKBadgeLabelKey;
         NSMutableString *msg = [NSMutableString string];
         NSString *museKey = [DKTokenCapture museAPIKey];
         if (tokens.count == 0) {
-            [msg appendString:@"尚未捕获到 Token。\n登录账号后 3~5 秒内会自动捕获（来源：网络响应 / WebView / 本地存储 / Keychain），捕获后自动写入剪贴板并弹通知。"];
+            [msg appendString:@"尚未捕获到 Token。\n登录账号后 3~5 秒内会自动捕获（来源：网络响应 / WebView / 本地存储 / Keychain）。捕获结果只静默落盘，不再弹通知、不覆盖剪贴板；要拿值请点下面的复制按钮。"];
         } else {
             [tokens enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
                 NSString *shown = v.length > 64 ? [[v substringToIndex:64] stringByAppendingString:@"…"] : v;
