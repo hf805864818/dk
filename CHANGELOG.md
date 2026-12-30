@@ -1,25 +1,9 @@
-# Changelog
+﻿# Changelog
 
-## [1.0.124] - 2026-12-28
+## [1.0.127] - 2026-12-30
 
-- 18c19bd fix(muse): add readiness gate and main-thread UI marshaling to token capture
-- 6d26c6f fix(muse): scope fallback key to Hatch process and move rescan scan off main thread
-- 15b417a fix(muse): remove duplicated CFPreferences guard introduced during crash fix
-- baedf0a fix(muse): prevent startup crash in token capture by adding exception guards and reducing scan frequency
-
-
-## [1.0.123] - 2026-12-28
-
-- 77944c0 fix(muse): only scan keychain items belonging to current account
-- e502208 feat(muse): capture Muse/Hatch API key and add copy button in Token viewer
-
-
-## [1.0.122] - 2026-12-27
-
-- dada7ee ci: use Intel macOS runner to avoid arm64 queue
-- 1302027 fix(muse): isolate App Group/suite/keychain and preserve login state on account switch; fix weak osstub
-- d571ef0 v1.0.121: Token auto-capture (Cookie/localStorage/network/defaults) + dual copy buttons + com.xiaohuanxiong.office injection
-
+- fix: 关闭 Token 捕获后的横幅通知与剪贴板自动覆盖，后台抓取只静默落盘
+- feat: dk.plist 新增 NotifyOnTokenCapture / AutoCopyTokensToPasteboard 两个开关，默认均为 false
 
 ## [1.0.116] - 2026-08-14
 
