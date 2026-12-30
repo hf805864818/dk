@@ -1,5 +1,13 @@
 # Changelog
 
+## [﻿1.0.128] - 2026-12-30
+
+- 2bbcab7 v1.0.127: 关闭 Token 捕获横幅通知与剪贴板自动覆盖（默认全关），新增 plist 开关
+- 292cf44 v1.0.127: 关闭 Token 捕获横幅通知与剪贴板自动覆盖（默认全关），新增 plist 开关
+- c46f9b3 v1.0.127: 关闭 Token 捕获横幅通知与剪贴板自动覆盖（默认全关），新增 plist 开关
+- 817a66f v1.0.127: 关闭 Token 捕获横幅通知与剪贴板自动覆盖（默认全关），新增 plist 开关
+
+
 ## [1.0.124] - 2026-12-28
 
 - 18c19bd fix(muse): add readiness gate and main-thread UI marshaling to token capture
