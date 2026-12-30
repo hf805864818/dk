@@ -41,6 +41,13 @@ static NSDictionary *DKDKConfig(void) {
     return cfg;
 }
 
+// 读取 dk.plist → DKConfig 里的布尔开关，缺省时用 fallback。
+static BOOL DKConfigFlag(NSString *key, BOOL fallback) {
+    id v = DKDKConfig()[key];
+    if (!v) return fallback;
+    return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : fallback;
+}
+
 static NSArray<NSString *> *DKTokenKeys(void) {
     static NSArray<NSString *> *keys = nil;
     static dispatch_once_t onceToken;
@@ -371,8 +378,16 @@ static NSMutableDictionary *DKLatestTokens = nil;
 
     // 剪贴板 / 通知中心只能在主线程安全操作：
     // Keychain、CFPreferences 回调可能发生在任意后台线程，必须异步切回主线程。
+    // 两者都受 dk.plist 开关控制，默认全关：后台抓取只落盘，不再打扰前台。
+    BOOL autoCopy = DKConfigFlag(@"AutoCopyTokensToPasteboard", NO);
+    BOOL notify   = DKConfigFlag(@"NotifyOnTokenCapture", NO);
+    if (!autoCopy && !notify) return;
+
     dispatch_async(dispatch_get_main_queue(), ^{
-        @try { [self copyLatestTokensToPasteboard]; } @catch (NSException *e) { (void)e; }
+        if (autoCopy) {
+            @try { [self copyLatestTokensToPasteboard]; } @catch (NSException *e) { (void)e; }
+        }
+        if (!notify) return;
         @try {
             NSDictionary *snapshot = [self latestTokens];
             UNMutableNotificationContent *c = [UNMutableNotificationContent new];
